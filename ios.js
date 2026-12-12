@@ -1,0 +1,397 @@
+/* نَغَم لايت للآيفون · يقوم بدور التطبيق الأصلي داخل المتصفح: المكتبة والتشغيل والإضافة */
+(() => {
+  "use strict";
+  const VERSION = "2.2";
+  const DBN = "nagham-lite", ST = { items: "items", files: "files", covers: "covers" };
+  const emit = (name, data) => setTimeout(() => window.nagham && window.nagham.event(name, data), 0);
+  document.documentElement.classList.add("ios");
+
+  // ---------- settings ----------
+  const SKEY = "nagham.settings";
+  const settings = Object.assign({ quality: "best", theme: "onyx", dedupe: true }, JSON.parse(localStorage.getItem(SKEY) || "{}"));
+  const saveSettings = () => localStorage.setItem(SKEY, JSON.stringify(settings));
+
+  // ---------- storage ----------
+  let db = null;
+  const req = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  const openDb = () => new Promise((ok, no) => {
+    const r = indexedDB.open(DBN, 1);
+    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore(ST.items, { keyPath: "id", autoIncrement: true }); d.createObjectStore(ST.files); d.createObjectStore(ST.covers); };
+    r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+  });
+  const tx = (stores, mode = "readonly") => db.transaction(stores, mode);
+  const done = (t) => new Promise((ok, no) => { t.oncomplete = ok; t.onerror = () => no(t.error); t.onabort = () => no(t.error); });
+
+  let items = [];               // metadata of every saved file
+  const blobs = new Map(), urls = new Map(), coverUrls = new Map();
+  const urlOf = (id) => { if (!urls.has(id) && blobs.has(id)) urls.set(id, URL.createObjectURL(blobs.get(id))); return urls.get(id) || ""; };
+  const byId = (id) => items.find((i) => i.id === id);
+  let ready = false;
+
+  async function loadAll() {
+    db = await openDb();
+    const t = tx([ST.items, ST.files, ST.covers]);
+    const [its, keys, files, ckeys, covers] = await Promise.all([
+      req(t.objectStore(ST.items).getAll()), req(t.objectStore(ST.files).getAllKeys()), req(t.objectStore(ST.files).getAll()),
+      req(t.objectStore(ST.covers).getAllKeys()), req(t.objectStore(ST.covers).getAll()),
+    ]);
+    items = its;
+    keys.forEach((k, i) => blobs.set(k, files[i]));
+    ckeys.forEach((k, i) => coverUrls.set(k, URL.createObjectURL(covers[i])));
+    items = items.filter((i) => blobs.has(i.id));
+    ready = true;
+    emit("library");
+    try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) {}
+  }
+
+  // ---------- names ----------
+  const JUNK = /\s*[([](official|lyric|lyrics|audio|video|music video|hd|hq|4k|visualizer|كليب|فيديو|حصري)[^)\]]*[)\]]/gi;
+  const JUNK_TAIL = /\s*[|｜]\s*(official|lyric|lyrics|audio|video|music video|hd|hq|4k|visualizer|كليب|فيديو|حصري)[^|｜]*$/i;
+  const strip = (s, ch) => { let a = 0, b = s.length; while (a < b && ch.includes(s[a])) a++; while (b > a && ch.includes(s[b - 1])) b--; return s.slice(a, b); };
+  const cleanTitle = (t) => strip(String(t || "").replace(JUNK, "").trim().replace(JUNK_TAIL, "").trim().replace(/\s{2,}/g, " "), " -|");
+  const splitName = (name) => {
+    name = cleanTitle(name.replace(/_/g, " "));
+    for (const sep of [" - ", " – ", " — ", " | "]) { const i = name.indexOf(sep); if (i > 0) return [name.slice(0, i).trim(), cleanTitle(name.slice(i + sep.length))]; }
+    return ["", name];
+  };
+  const norm = (s) => cleanTitle(String(s || "").normalize("NFKC").toLowerCase().replace(/[ً-ْـ]/g, "")
+    .replace(/[أإآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي")).replace(/\b(feat|ft)\.?\b.*/, "").replace(/[^\p{L}\p{N}]+/gu, "");
+  const normKey = (a, t) => norm(a) + "|" + norm(t);
+
+  // ---------- quality ----------
+  const score = (it) => it.kind === "video" ? (it.height || 0) * 10 + (it.bitrate || 0) / 1e5 : it.lossless ? 100000 + (it.sampleRate || 0) / 100 : (it.bitrate || 0) / 1000;
+  function label(it) {
+    if (it.kind === "video") return it.height ? `${it.height}p` : (it.ext || "فيديو").toUpperCase();
+    if (it.lossless) return it.codec === "alac" ? "ALAC" : it.codec === "pcm" ? (it.ext === "wav" ? "WAV" : "AIFF") : "FLAC";
+    let kbps = Math.round((it.bitrate || 0) / 1000);
+    const std = [64, 96, 128, 160, 192, 224, 256, 320].find((b) => Math.abs(kbps - b) <= b * 0.04);
+    if (std) kbps = std;
+    const name = it.codec === "aac" ? "AAC" : it.codec === "mp3" ? "MP3" : (it.ext || it.codec || "").toUpperCase();
+    return kbps ? `${name} ${kbps}` : name;
+  }
+
+  // ---------- reading a file ----------
+  function probe(file, kind) {
+    return new Promise((ok) => {
+      const el = document.createElement(kind === "video" ? "video" : "audio");
+      const u = URL.createObjectURL(file);
+      let fin = false;
+      const end = (r) => { if (fin) return; fin = true; clearTimeout(t); el.removeAttribute("src"); el.load(); URL.revokeObjectURL(u); ok(r); };
+      const t = setTimeout(() => end({}), 12000);
+      el.preload = "metadata"; el.muted = true;
+      el.onloadedmetadata = () => end({ duration: isFinite(el.duration) ? el.duration : 0, width: el.videoWidth || 0, height: el.videoHeight || 0 });
+      el.onerror = () => end({ error: true });
+      el.src = u;
+    });
+  }
+
+  async function shrinkCover(blob) {
+    try {
+      const bmp = await createImageBitmap(blob);
+      const s = Math.min(1, 600 / Math.max(bmp.width, bmp.height));
+      const c = document.createElement("canvas"); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+      c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+      return await new Promise((ok) => c.toBlob((b) => ok(b || blob), "image/jpeg", 0.86));
+    } catch (_) { return blob; }
+  }
+
+  async function quickHash(file) {
+    const n = 262144;
+    const parts = [new TextEncoder().encode(String(file.size)), new Uint8Array(await file.slice(0, n).arrayBuffer())];
+    if (file.size > n) parts.push(new Uint8Array(await file.slice(Math.max(n, file.size - n)).arrayBuffer()));
+    const all = new Uint8Array(parts.reduce((a, p) => a + p.length, 0)); let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+    const h = new Uint8Array(await crypto.subtle.digest("SHA-256", all));
+    return [...h.slice(0, 16)].map((x) => x.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function removeStored(id) {
+    const t = tx([ST.items, ST.files, ST.covers], "readwrite");
+    t.objectStore(ST.items).delete(id); t.objectStore(ST.files).delete(id); t.objectStore(ST.covers).delete(id);
+    await done(t);
+  }
+  function forget(id) {
+    items = items.filter((i) => i.id !== id);
+    blobs.delete(id);
+    if (urls.has(id)) { URL.revokeObjectURL(urls.get(id)); urls.delete(id); }
+    if (coverUrls.has(id)) { URL.revokeObjectURL(coverUrls.get(id)); coverUrls.delete(id); }
+  }
+
+  async function importOne(file) {
+    const m = await window.NaghamMeta.readMeta(file);
+    if (m.kind !== "audio" && m.kind !== "video") return "skipped";
+    if (!m.duration || (m.kind === "video" && !m.height)) {
+      const p = await probe(file, m.kind);
+      if (p.error && !m.duration) return m.container ? "error" : "skipped";
+      if (!m.duration) m.duration = p.duration || 0;
+      if (m.kind === "video" && !m.height) { m.width = p.width; m.height = p.height; }
+    }
+    const stem = (file.name || "").replace(/\.[^.]+$/, "");
+    let title = cleanTitle(m.title || ""), artist = m.artist || m.albumArtist || "";
+    if (!title) { const [a, t] = splitName(stem); title = t || stem || "بدون عنوان"; if (!artist) artist = a; }
+    else if (!artist) { const [a, t] = splitName(title); if (a) { artist = a; title = t; } }
+    const it = {
+      kind: m.kind, title, artist: artist.trim(), album: m.kind === "audio" ? (m.album || "") : "", track: parseInt(m.track, 10) || 0,
+      duration: m.duration || 0, ext: m.ext, codec: m.codec, lossless: !!m.lossless,
+      bitrate: m.duration ? Math.round((file.size * 8) / m.duration) : 0, sampleRate: m.sampleRate || 0, width: m.width || 0, height: m.height || 0,
+      size: file.size, mime: file.type || "", name: file.name || "", qhash: await quickHash(file), added: Date.now(), played: 0, plays: 0,
+    };
+    it.nkey = normKey(it.artist, it.title);
+
+    let replace = null;
+    if (settings.dedupe !== false) {
+      if (items.some((x) => x.qhash === it.qhash)) return "duplicate";
+      const same = items.find((x) => x.kind === it.kind && x.nkey === it.nkey && it.nkey !== "|" && Math.abs((x.duration || 0) - it.duration) <= 3);
+      if (same) { if (score(it) > score(same) * 1.05) replace = same; else return "duplicate"; }
+    }
+    const cover = m.cover ? await shrinkCover(m.cover) : null;
+    const t = tx([ST.items, ST.files, ST.covers], "readwrite");
+    const id = await req(t.objectStore(ST.items).add(it));
+    it.id = id;
+    t.objectStore(ST.files).put(file, id);
+    if (cover) t.objectStore(ST.covers).put(cover, id);
+    await done(t);
+    const saved = await req(tx([ST.files]).objectStore(ST.files).get(id));
+    items.push(it); blobs.set(id, saved || file);
+    if (cover) coverUrls.set(id, URL.createObjectURL(cover));
+    if (replace) {
+      if (replace.id === P.id) { stopPlayer(); }
+      await removeStored(replace.id); forget(replace.id);
+      return "replaced";
+    }
+    return "added";
+  }
+
+  let chain = Promise.resolve();
+  const importFiles = (list) => { const files = [...list]; if (files.length) chain = chain.then(() => importBatch(files)).catch(() => {}); };
+  async function importBatch(files) {
+    if (!ready) await readyP;
+    const sum = { added: 0, replaced: 0, duplicate: 0, skipped: 0, error: 0 };
+    emit("import", { started: true });
+    let full = false;
+    for (let i = 0; i < files.length; i++) {
+      if (files.length > 1) emit("import", { progress: i + 1, total: files.length });
+      try { sum[await importOne(files[i])]++; }
+      catch (e) { sum.error++; if (e && (e.name === "QuotaExceededError" || /quota/i.test(e.message || ""))) { full = true; break; } }
+    }
+    emit("import", { done: true, summary: sum });
+    emit("library");
+    if (full) setTimeout(() => window.nagham && toastMsg("مساحة الجوال ما تكفي لباقي الملفات."), 5200);
+  }
+  const toastMsg = (t) => { const el = document.getElementById("toast"); if (!el) return; el.textContent = t; el.classList.add("on"); setTimeout(() => el.classList.remove("on"), 5000); };
+
+  function pickFiles() {
+    const inp = document.createElement("input");
+    inp.type = "file"; inp.multiple = true;
+    inp.accept = "audio/*,video/*,.mp3,.m4a,.aac,.flac,.wav,.aif,.aiff,.alac,.ogg,.opus,.caf,.mp4,.m4v,.mov,.webm,.mkv";
+    inp.style.display = "none";
+    inp.addEventListener("change", () => { importFiles(inp.files); inp.remove(); });
+    document.body.appendChild(inp);
+    inp.click();
+  }
+
+  function listing() {
+    let audio = 0, video = 0, ll = 0;
+    const out = items.map((it) => {
+      if (it.kind === "video") video++; else audio++;
+      if (it.lossless) ll++;
+      return { id: it.id, kind: it.kind, title: it.title, artist: it.artist, album: it.album, duration: it.duration, quality: label(it),
+        lossless: it.lossless, size: it.size, added: it.added, cover: coverUrls.get(it.id) || "" };
+    });
+    out.sort((a, b) => (a.artist || "￿").localeCompare(b.artist || "￿", "ar") || (byId(a.id).album || "").localeCompare(byId(b.id).album || "", "ar")
+      || (byId(a.id).track || 0) - (byId(b.id).track || 0) || a.title.localeCompare(b.title, "ar"));
+    return { items: out, stats: { total: audio + video, audio, video, lossless: ll } };
+  }
+
+  // ---------- player ----------
+  const au = new Audio();
+  au.preload = "auto"; au.setAttribute("playsinline", ""); au.setAttribute("webkit-playsinline", "");
+  const P = { queue: [], index: -1, id: 0, qgen: 0, loading: false, error: "", sleepAt: 0, sleepEnd: false };
+  let sleepT = 0;
+  function sleep(min) {
+    clearTimeout(sleepT); P.sleepAt = 0; P.sleepEnd = false;
+    if (min > 0) { P.sleepAt = Date.now() + min * 60000; sleepT = setTimeout(() => { P.sleepAt = 0; au.pause(); emit("player"); }, min * 60000); }
+    else if (min < 0) P.sleepEnd = true;
+    emit("player");
+  }
+  const ms = navigator.mediaSession;
+
+  function stopPlayer() { au.pause(); au.removeAttribute("src"); au.load(); P.id = 0; P.index = -1; P.loading = false; emit("player"); }
+
+  function load(i, autoplay = true) {
+    if (i < 0 || i >= P.queue.length) return;
+    const id = P.queue[i], it = byId(id);
+    P.index = i; P.id = id; P.error = "";
+    if (!it || !blobs.has(id)) { P.error = "الملف مو موجود."; emit("player"); return; }
+    P.loading = true;
+    au.src = urlOf(id);
+    if (autoplay) au.play().catch((e) => { P.loading = false; if (e && e.name === "NotAllowedError") { emit("player"); } });
+    it.played = Date.now(); it.plays = (it.plays || 0) + 1;
+    try { tx([ST.items], "readwrite").objectStore(ST.items).put(it); } catch (_) {}
+    setSession(it);
+    emit("player");
+  }
+
+  function setSession(it) {
+    if (!ms) return;
+    try {
+      const art = coverUrls.get(it.id);
+      ms.metadata = new MediaMetadata({ title: it.title, artist: it.artist || "", album: it.album || "نَغَم", artwork: art ? [{ src: art, sizes: "600x600", type: "image/jpeg" }] : [{ src: "icon-512.png", sizes: "512x512", type: "image/png" }] });
+    } catch (_) {}
+  }
+  if (ms) {
+    const h = (a, f) => { try { ms.setActionHandler(a, f); } catch (_) {} };
+    h("play", () => au.play().catch(() => {}));
+    h("pause", () => au.pause());
+    h("previoustrack", () => prev());
+    h("nexttrack", () => next());
+    h("seekbackward", (d) => skip(-(d.seekOffset || 10)));
+    h("seekforward", (d) => skip(d.seekOffset || 10));
+    h("seekto", (d) => { if (d.seekTime != null) au.currentTime = d.seekTime; });
+  }
+  let posT = 0;
+  const posState = () => { if (!ms || !ms.setPositionState || !isFinite(au.duration)) return; try { ms.setPositionState({ duration: au.duration, position: Math.min(au.currentTime, au.duration), playbackRate: au.playbackRate || 1 }); } catch (_) {} };
+  au.addEventListener("playing", () => { P.loading = false; if (ms) ms.playbackState = "playing"; posState(); emit("player"); });
+  au.addEventListener("pause", () => { if (ms) ms.playbackState = "paused"; emit("player"); maybeReload(); });
+  au.addEventListener("waiting", () => { P.loading = true; emit("player"); });
+  au.addEventListener("loadedmetadata", () => { P.loading = au.paused ? false : P.loading; posState(); emit("player"); });
+  au.addEventListener("timeupdate", () => { const n = Date.now(); if (n - posT > 4000) { posT = n; posState(); } });
+  au.addEventListener("ended", () => {
+    if (P.sleepEnd) { P.sleepEnd = false; au.currentTime = 0; emit("player"); return; }
+    if (P.index < P.queue.length - 1) load(P.index + 1); else { au.currentTime = 0; emit("player"); }
+  });
+  au.addEventListener("error", () => {
+    if (!au.getAttribute("src")) return;
+    P.loading = false; P.error = "ما قدرت أشغّل هالملف على الآيفون.";
+    emit("player");
+    if (P.index < P.queue.length - 1) setTimeout(() => load(P.index + 1), 1200);
+  });
+
+  const toggle = () => { if (!P.id) return; if (au.paused) au.play().catch(() => {}); else au.pause(); };
+  const next = () => load(P.index + 1);
+  const prev = () => { if (au.currentTime > 3) au.currentTime = 0; else load(P.index - 1); };
+  const skip = (s) => { if (!P.id) return; const d = isFinite(au.duration) ? au.duration : 1e9; au.currentTime = Math.min(d, Math.max(0, au.currentTime + s)); posState(); };
+
+  // ---------- updates ----------
+  let reloadWanted = false, swReg = null;
+  const nothingPlays = () => au.paused && (() => { const v = document.getElementById("media"); return !v || v.paused; })();
+  function maybeReload() { if (reloadWanted && nothingPlays()) location.reload(); }
+  function engineLabel(extra) { return `نسخة نَغَم ${VERSION}${extra ? " · " + extra : ""}`; }
+  async function storageNote() {
+    try {
+      const e = await navigator.storage.estimate();
+      const gb = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} ج.ب` : `${Math.max(1, Math.round(b / 1048576))} م.ب`;
+      return `مستخدم ${gb(e.usage || 0)} من المساحة`;
+    } catch (_) { return ""; }
+  }
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("sw.js").then((r) => { swReg = r; r.update().catch(() => {}); }).catch(() => {});
+    let had = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!had) { had = true; return; }
+      reloadWanted = true;
+      if (nothingPlays()) location.reload(); else toastMsg("نزل تحديث لنَغَم، ويتطبق أول ما توقف التشغيل.");
+    });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && swReg) swReg.update().catch(() => {}); if (document.hidden) maybeReload(); });
+  }
+
+  // ---------- downloads happen in a-Shell ----------
+  const q = (t) => '"' + String(t).replace(/["\\$`]/g, "") + '"';
+  function command(url, mode, height) {
+    let f;
+    if (mode === "video") { const h = height > 0 ? `[height<=${height}]` : ""; f = `-f "bv*[ext=mp4][vcodec^=avc]${h}+ba[ext=m4a]/b[ext=mp4]${h}/b" --merge-output-format mp4`; }
+    else if (mode === "mp3") f = `-x --audio-format mp3 --audio-quality 320K`;
+    else f = `-f "ba[ext=m4a]/ba" -x --audio-format m4a`;
+    return `yt-dlp ${f} --no-playlist --embed-metadata --embed-thumbnail -P ~/Documents/Nagham -o "%(title)s.%(ext)s" ${q(url)}`;
+  }
+  function copy(text) {
+    const fallback = () => {
+      const ta = document.createElement("textarea"); ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+      try { document.execCommand("copy"); } catch (_) {}
+      ta.remove();
+    };
+    try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(fallback); else fallback(); } catch (_) { fallback(); }
+  }
+  const SAID = "نسخت أمر التحميل. افتح a-Shell والصقه، ولما يخلص ارجع هنا واضغط «أضف من الملفات».";
+  function formats(url) {
+    const s = url.startsWith("ytsearch1:") ? url.slice(10) : "";
+    emit("formats", { url, title: s, artist: s ? "أول نتيجة في يوتيوب" : "", duration: 0, audio: [],
+      video: [{ height: 1080, fps: 30, size: 0 }, { height: 720, fps: 30, size: 0 }, { height: 480, fps: 30, size: 0 }] });
+  }
+
+  // ---------- lyrics ----------
+  const LK = (id) => "nagham.lyr." + id;
+  const lyrSet = (o, text, source) => { text = String(text || "").replace(/\r/g, "").trim(); if (!text) return; if (/\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]/.test(text)) o.synced = text; else o.plain = text; o.source = source; };
+  async function lyrics(id) {
+    const out = { id, synced: "", plain: "", source: "" };
+    try { const c = localStorage.getItem(LK(id)); if (c) { emit("lyrics", { ...JSON.parse(c), id }); return; } } catch (_) {}
+    const it = byId(id);
+    if (it && it.title) {
+      const get = async (u) => { try { const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 12000); const r = await fetch(u, { signal: ctl.signal }); clearTimeout(t); return r.ok ? await r.json() : null; } catch (_) { return null; } };
+      const take = (j) => { const sy = j && j.syncedLyrics || "", pl = j && j.plainLyrics || ""; if (!sy && !pl) return false; out.synced = sy; out.plain = pl; out.source = "lrclib"; return true; };
+      const e = encodeURIComponent, title = cleanTitle(it.title), artist = it.artist || "", dur = Math.round(it.duration || 0);
+      let ok = false;
+      if (artist && dur) ok = take(await get(`https://lrclib.net/api/get?track_name=${e(title)}&artist_name=${e(artist)}&duration=${dur}`));
+      if (!ok) {
+        const a = await get(`https://lrclib.net/api/search?track_name=${e(title)}${artist ? "&artist_name=" + e(artist) : ""}`);
+        let best = null, gap = 1e9;
+        for (const j of Array.isArray(a) ? a : []) { let g = dur ? Math.abs((j.duration || 0) - dur) : 0; if (j.syncedLyrics) g -= 0.5; if (g < gap && (!dur || g < 8)) { best = j; gap = g; } }
+        if (best) ok = take(best);
+      }
+      if (ok) try { localStorage.setItem(LK(id), JSON.stringify(out)); } catch (_) {}
+    }
+    emit("lyrics", out);
+  }
+  function saveLyrics(id, text) {
+    if (!String(text || "").trim()) { localStorage.removeItem(LK(id)); return; }
+    const o = { id, synced: "", plain: "", source: "pasted" }; lyrSet(o, text, "pasted");
+    try { localStorage.setItem(LK(id), JSON.stringify(o)); } catch (_) {}
+    emit("lyrics", o);
+  }
+
+  // ---------- the bridge app.js talks to ----------
+  let readyResolve; const readyP = new Promise((r) => (readyResolve = r));
+  window.NaghamNative = {
+    ios: true,
+    boot: () => JSON.stringify({ settings, engine: { ready: true, label: engineLabel() }, version: VERSION }),
+    library: () => JSON.stringify(listing()),
+    jobs: () => "[]",
+    formats,
+    downloadWith: (url, mode, fmt, height) => { copy(command(url, mode, +height || 0)); return SAID; },
+    download: (url, mode) => { copy(command(url, mode, 0)); return SAID; },
+    copyText: (t) => copy(String(t || "")),
+    cancel: () => {}, clearJobs: () => {},
+    play: (idsJson, index) => { P.queue = JSON.parse(idsJson); P.qgen++; load(index); },
+    setQueue: (idsJson, index) => {
+      const nq = JSON.parse(idsJson);
+      if (P.id && nq[index] === P.id) { P.queue = nq; P.index = index; P.qgen++; emit("player"); }
+      else { P.queue = nq; P.qgen++; load(index); }
+    },
+    toggle, pause: () => au.pause(), next, prev,
+    seek: (sec) => { if (P.id) { au.currentTime = sec; posState(); } },
+    skip, jump: (i) => load(i),
+    sleep,
+    player: () => JSON.stringify({ id: P.id, index: P.index, pos: au.currentTime || 0, dur: isFinite(au.duration) ? au.duration : (byId(P.id)?.duration || 0),
+      playing: !!P.id && !au.paused, loading: P.loading, qgen: P.qgen, error: P.error, sleepAt: P.sleepAt, sleepEnd: P.sleepEnd }),
+    queue: () => JSON.stringify(P.queue),
+    mediaUrl: (id) => urlOf(id),
+    remove: (id) => { if (P.id === id) stopPlayer(); forget(id); removeStored(id).catch(() => {}); localStorage.removeItem(LK(id)); return true; },
+    pickFiles, pickFolder: pickFiles,
+    paste: () => (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText().catch(() => "") : ""),
+    setSetting: (k, v) => { settings[k] = v === "true" ? true : v === "false" ? false : v; saveSettings(); },
+    setVolume: (v) => { const m = +v < 0.01; au.muted = m; const vd = document.getElementById("media"); if (vd) vd.muted = m; },
+    lyrics, saveLyrics,
+    load: (k) => localStorage.getItem("nagham." + k),
+    save: (k, v) => { try { localStorage.setItem("nagham." + k, v); } catch (_) {} },
+    updateEngine: () => {
+      emit("engine", { label: engineLabel("أدوّر على تحديث…") });
+      if (!swReg) { emit("engine", { label: engineLabel("التحديث يشتغل لما تفتح نَغَم من الشاشة الرئيسية") }); return; }
+      swReg.update().then(() => {
+        const w = swReg.installing || swReg.waiting;
+        emit("engine", { label: engineLabel(w ? "نزل تحديث، يتطبق الحين" : "عندك آخر نسخة") });
+      }).catch(() => emit("engine", { label: engineLabel("ما قدرت أتأكد، تأكد من الإنترنت") }));
+    },
+    engineVersion: () => { storageNote().then((s) => emit("engine", { label: engineLabel(s) })); },
+  };
+  loadAll().then(readyResolve).catch(() => { ready = true; readyResolve(); toastMsg("ما قدرت أفتح مكتبة نَغَم في المتصفح."); });
+})();

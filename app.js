@@ -1,0 +1,1422 @@
+/* نَغَم لايت ٢ · الواجهة (أندرويد، ويندوز، آيفون) */
+(() => {
+  "use strict";
+  const N = window.NaghamNative;
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const has = (k) => typeof N[k] === "function";
+
+  // ---------- helpers ----------
+  const J = (s, d) => { try { const v = JSON.parse(s); return v == null ? d : v; } catch (_) { return d; } };
+  const fmt = (s) => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, "0"); return h ? `${h}:${String(m).padStart(2, "0")}:${x}` : `${m}:${x}`; };
+  const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const AR = (x) => String(x).replace(/\d/g, (d) => "٠١٢٣٤٥٦٧٨٩"[d]);
+  const TINTS = ["#7A4B2A", "#5A2230", "#2F4A44", "#3A3F55", "#6B5A2E", "#4B3523", "#45503A", "#3B3340"];
+  const hash = (t) => { let h = 0; for (const c of t || "") h = (h * 31 + c.charCodeAt(0)) | 0; return Math.abs(h); };
+  const tint = (t) => TINTS[hash(t) % TINTS.length];
+  const letter = (t) => (t || "؟").trim().charAt(0) || "؟";
+  const artStyle = (it) => it && it.cover ? `background-image:url('${it.cover}')` : `background-color:${tint(it ? (it.artist || it.title) : "")}`;
+  const artInner = (it) => it && it.cover ? "" : esc(letter(it && it.title));
+  const icon = (id) => `<svg><use href="#i-${id}"/></svg>`;
+  const buzz = () => { try { navigator.vibrate && navigator.vibrate(12); } catch (_) {} };
+  const songs = (n) => n === 1 ? "أغنية وحدة" : n === 2 ? "أغنيتين" : `${AR(n)} ${n >= 3 && n <= 10 ? "أغاني" : "أغنية"}`;
+  let toastT;
+  const toast = (msg, ms = 3200) => { const t = $("#toast"); t.textContent = msg; t.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), ms); };
+  const summaryText = (r) => {
+    const p = [];
+    if (r.added) p.push(`انضاف ${AR(r.added)}`);
+    if (r.replaced) p.push(`${AR(r.replaced)} بجودة أعلى حلّت محل القديم`);
+    if (r.duplicate) p.push(`تجاهلت ${AR(r.duplicate)} مكررة`);
+    if (r.skipped) p.push(`${AR(r.skipped)} مو ملف صوت أو فيديو`);
+    if (r.error) p.push(`${AR(r.error)} ما قدرت أقراها`);
+    return p.join("، ") || "ما فيه شي جديد";
+  };
+
+  // ---------- state ----------
+  const S = { items: [], byId: new Map(), settings: {}, engine: {}, folders: {}, tab: "lib", chip: 0, ps: {}, queue: [], qi: -1, cur: null,
+    mode: "audio", from: "كل الأغاني", jobs: [], seenDone: new Set(), list: null, overlays: [], pal: new Map(), q: "" };
+  let DESK = false;   // wide screens (iPad): sidebar, song columns, bottom bar
+  const byId = (id) => S.byId.get(id);
+
+  // his own things: favourites, playlists, studio settings, presets, choices
+  const D = { fav: [], lists: [], fx: {}, presets: [], prefs: { shuffle: false, repeat: 0, lOff: 0, lSize: 28 }, resume: {} };
+  const loadData = () => {
+    let raw = has("load") ? N.load("data") : null;
+    if (!raw) { try { raw = localStorage.getItem("nagham.data"); } catch (_) {} }
+    const d = J(raw, {});
+    for (const k of Object.keys(D)) if (d[k] != null) D[k] = k === "prefs" ? { ...D.prefs, ...d[k] } : d[k];
+  };
+  let saveT = 0;
+  const saveData = () => {
+    clearTimeout(saveT);
+    saveT = setTimeout(() => {
+      const s = JSON.stringify(D);
+      if (has("save")) N.save("data", s); else { try { localStorage.setItem("nagham.data", s); } catch (_) {} }
+    }, 250);
+  };
+  const isFav = (id) => D.fav.includes(id);
+  const setFav = (id, on) => { D.fav = D.fav.filter((x) => x !== id); if (on) D.fav.unshift(id); saveData(); };
+
+  // ---------- smart shuffle: never the same artist twice in a row ----------
+  function smartShuffle(ids, keepFirst) {
+    const pool = ids.slice();
+    const out = [];
+    if (keepFirst != null && pool.includes(keepFirst)) { out.push(keepFirst); pool.splice(pool.indexOf(keepFirst), 1); }
+    for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+    const art = (id) => (byId(id)?.artist || "").trim();
+    while (pool.length) {
+      const last = out.length ? art(out[out.length - 1]) : null;
+      let k = pool.findIndex((id) => !last || art(id) !== last);
+      if (k < 0) k = 0;
+      out.push(pool.splice(k, 1)[0]);
+    }
+    return out;
+  }
+
+  // ---------- smart lists ----------
+  const DAY = 86400;
+  function smartLists() {
+    const now = Date.now() / 1000, audio = S.items.filter((i) => i.kind === "audio");
+    const L = [];
+    const most = audio.filter((i) => i.plays > 0).sort((a, b) => b.plays - a.plays || b.played - a.played).slice(0, 50);
+    L.push({ id: "s:most", name: "الأكثر تشغيلًا", icon: "fire", items: most.map((i) => i.id), note: most.length ? "تتحدث كل ما تسمع" : "تتعبى أول ما تسمع" });
+    const recent = audio.slice().sort((a, b) => b.added - a.added).slice(0, 50);
+    L.push({ id: "s:new", name: "أضيفت مؤخرًا", icon: "new", items: recent.map((i) => i.id), note: "آخر ٥٠ أغنية" });
+    const old = audio.filter((i) => !i.played || now - i.played > 14 * DAY).sort((a, b) => (a.played || 0) - (b.played || 0) || a.added - b.added).slice(0, 50);
+    L.push({ id: "s:old", name: "ما سمعتها من زمان", icon: "clock", items: old.map((i) => i.id), note: "ما تشغّلت من أسبوعين أو أكثر" });
+    const fxIds = Object.keys(D.fx).map(Number).filter((id) => byId(id) && !isPlain(D.fx[id]));
+    L.push({ id: "s:fx", name: "بإعدادات الاستوديو", icon: "studio", items: fxIds, note: "الأغاني اللي عدّلتها" });
+    const arts = new Map();
+    for (const i of audio) { const a = (i.artist || "").trim(); if (!a) continue; arts.set(a, (arts.get(a) || 0) + 1); }
+    [...arts.entries()].filter(([, n]) => n >= 3).sort((a, b) => b[1] - a[1]).slice(0, 8)
+      .forEach(([a]) => L.push(artistList(a)));
+    return L;
+  }
+  const artistList = (a) => ({ id: "a:" + a, name: a, icon: "user", artist: true, items: S.items.filter((i) => i.kind === "audio" && (i.artist || "").trim() === a).map((i) => i.id) });
+  const listById = (id) => {
+    if (id === "fav") return { id, name: "المفضلة", icon: "heart", items: D.fav.filter((x) => byId(x)) };
+    if (id.startsWith("a:")) return artistList(id.slice(2));
+    if (id.startsWith("s:")) return smartLists().find((l) => l.id === id);
+    const l = D.lists.find((x) => x.id === id);
+    return l ? { ...l, items: l.items.filter((x) => byId(x)), custom: true } : null;
+  };
+
+  // ---------- library ----------
+  function loadLibrary() {
+    const d = J(N.library(), {});
+    S.items = (d.items || []).map((i) => ({ plays: 0, played: 0, ...i }));
+    S.byId = new Map(S.items.map((i) => [i.id, i]));
+    renderLib();
+    if (S.list) renderList();
+    if ($("#o-search").classList.contains("on")) renderSearch();
+  }
+
+  const CHIPS = ["الكل", "أغاني", "فيديو", "المفضلة", "القوائم"];
+  function renderChips() {
+    $("#chips").innerHTML = CHIPS.map((t, i) => `<button class="chip pr${S.chip === i ? " on" : ""}" role="tab" aria-selected="${S.chip === i}" data-chip="${i}">${t}</button>`).join("");
+  }
+  $("#chips").addEventListener("click", (e) => { const b = e.target.closest("[data-chip]"); if (!b) return; S.chip = +b.dataset.chip; renderChips(); renderLib(); $("#p-lib").scrollTop = 0; });
+
+  const rowHtml = (it, opts = {}) => DESK && !opts.handle ? deskRow(it) : rowPhone(it, opts);
+  const rowPhone = (it, opts = {}) => `
+    <div class="row${S.cur && S.cur.id === it.id ? " cur" : ""}" data-id="${it.id}" role="button" tabindex="0">
+      <div class="art" style="${artStyle(it)}">${artInner(it)}<span class="eqw" aria-hidden="true"><i></i><i></i><i></i></span></div>
+      <div class="tx"><div class="ti t" dir="auto">${esc(it.title)}</div><div class="su t" dir="auto">${esc(it.artist || "غير معروف")}${it.album ? " · " + esc(it.album) : ""}</div></div>
+      <button class="fav pr${isFav(it.id) ? " on" : ""}" data-fav="${it.id}" aria-label="${isFav(it.id) ? "شيل من المفضلة" : "أضف للمفضلة"}"><span>${icon("heart")}</span></button>
+      ${opts.handle ? `<span class="handle" data-handle aria-label="اسحب للترتيب">${icon("grip")}</span>` : `<div class="meta"><span>${fmt(it.duration)}</span><b>${it.kind === "video" ? esc(it.quality || "فيديو") : esc(it.quality)}</b></div>`}
+    </div>`;
+
+  let renderTok = 0;
+  function renderRows(box, list, opts) {
+    const tok = ++renderTok;
+    box.innerHTML = "";
+    let i = 0;
+    const chunk = () => {
+      if (tok !== renderTok) return;
+      box.insertAdjacentHTML("beforeend", list.slice(i, i + 120).map((it) => rowHtml(it, opts)).join(""));
+      i += 120;
+      if (i < list.length) setTimeout(chunk, 16);
+    };
+    chunk();
+  }
+
+  let viewList = [];
+  function renderLib() {
+    const body = $("#libBody");
+    if (S.chip === 4) { renderPlaylists(body); return; }
+    const all = S.items.slice().sort((a, b) => b.added - a.added);
+    const sets = [all, all.filter((i) => i.kind === "audio"), all.filter((i) => i.kind === "video"), D.fav.map(byId).filter(Boolean)];
+    const titles = ["كل الأغاني", "الأغاني", "الفيديوهات", "المفضلة"];
+    viewList = sets[S.chip];
+    S.viewName = titles[S.chip];
+    if (!S.items.length) {
+      body.innerHTML = `<div class="empty"><b>مكتبتك فاضية</b>حمّل من تبويب التنزيل، أو أضف ملفات من الجوال من الإعدادات.</div>`;
+      return;
+    }
+    if (!viewList.length) {
+      body.innerHTML = S.chip === 3 ? `<div class="empty"><b>ما فيه مفضلة بعد</b>اضغط القلب جنب أي أغنية وتجي هنا.</div>` : `<div class="empty">ما فيه شي هنا بعد.</div>`;
+      return;
+    }
+    const cnt = S.chip === 2 ? `${AR(viewList.length)} مقطع` : songs(viewList.length);
+    body.innerHTML = `<div class="sec"><h2>${titles[S.chip]}</h2><span>${cnt}</span></div>${DESK ? deskHead() : ""}<div class="rows" id="libRows"></div>`;
+    renderRows($("#libRows"), viewList);
+  }
+
+  // playlists page
+  const mosaic = (ids, cls = "") => {
+    const its = ids.map(byId).filter(Boolean).slice(0, 4);
+    if (!its.length) return `<div class="mosaic none ${cls}">${icon("music")}</div>`;
+    if (its.length < 4) return `<div class="mosaic one ${cls}"><i style="${artStyle(its[0])}">${artInner(its[0])}</i></div>`;
+    return `<div class="mosaic ${cls}">${its.map((it) => `<i style="${artStyle(it)}">${artInner(it)}</i>`).join("")}</div>`;
+  };
+  let newListId = null;
+  function renderPlaylists(body) {
+    const fav = D.fav.filter((x) => byId(x));
+    const smart = smartLists();
+    body.innerHTML = `
+      <button class="favcard pr" data-list="fav"><span class="hic">${icon("heart").replace("<svg>", '<svg style="width:26px;height:26px;fill:currentColor">')}</span><span class="tx"><b>المفضلة</b><span>${songs(fav.length)}</span></span></button>
+      <div class="sec"><h2>قوائمي</h2><span>${AR(D.lists.length)}</span></div>
+      <div class="grid">
+        <button class="newbtn pr" id="newList">${icon("plus").replace("<svg>", '<svg style="width:28px;height:28px">')}قائمة جديدة</button>
+        ${D.lists.map((l) => `<button class="pcard pr${l.id === newListId ? " new" : ""}" data-list="${l.id}">${mosaic(l.items)}<b class="t">${esc(l.name)}</b><span>${songs(l.items.filter((x) => byId(x)).length)}</span></button>`).join("")}
+      </div>
+      <div class="sec"><h2>قوائم ذكية</h2><span>تترتب لحالها</span></div>
+      <div class="smart">${smart.map((l) => `<button class="srow pr" data-list="${esc(l.id)}"><span class="sic">${icon(l.icon)}</span><span class="tx"><b class="t">${esc(l.name)}</b><span>${songs(l.items.length)}${l.note ? " · " + l.note : ""}</span></span><span class="badge-auto">تلقائي</span></button>`).join("")}</div>`;
+    newListId = null;
+  }
+  document.addEventListener("click", (e) => {
+    const l = e.target.closest("[data-list]"); if (l) { openList(l.dataset.list); return; }
+    if (e.target.closest("#newList")) newListSheet();
+  });
+
+  function newListSheet(addId) {
+    openSheet(`<h3>قائمة جديدة</h3><input class="field" id="nlName" maxlength="40" placeholder="اسم القائمة، مثل سهرة الخميس"><button class="solid pr" id="nlOk">أنشئ</button><button class="soft pr" data-x>إلغاء</button>`);
+    setTimeout(() => { const f = $("#nlName"); f && f.focus(); }, 300);
+    const ok = () => {
+      const name = $("#nlName").value.trim(); if (!name) { $("#nlName").focus(); return; }
+      const l = { id: "l" + Date.now().toString(36), name, items: addId != null ? [addId] : [], created: Date.now() };
+      D.lists.unshift(l); newListId = l.id; saveData(); closeSheet();
+      toast(addId != null ? `انضافت لـ«${name}»` : `انعملت «${name}». أضف لها من زر القائمة في المشغل أو بالضغط المطوّل على أي أغنية`, 4200);
+      if (S.tab === "lib" && S.chip === 4) renderLib();
+    };
+    $("#nlOk").onclick = ok;
+    $("#nlName").onkeydown = (e) => { if (e.key === "Enter") ok(); };
+  }
+
+  // ---------- list page ----------
+  function openList(id) {
+    S.list = id;
+    pushOv("o-list");
+    renderList();
+    $("#o-list").scrollTop = 0;
+  }
+  function renderList() {
+    const L = listById(S.list);
+    if (!L) { closeOv(); return; }
+    const its = L.items.map(byId).filter(Boolean);
+    const total = its.reduce((s, i) => s + (i.duration || 0), 0);
+    const first = its.find((i) => i.cover) || its[0];
+    $("#o-list").style.setProperty("--plc", first ? (S.pal.get(first.id)?.[0] || tint(first.artist || first.title)) : "#3A2A14");
+    $("#listBody").innerHTML = `
+      <div class="plhead">${mosaic(L.items)}<h2 class="t" style="max-width:100%">${esc(L.name)}</h2><p>${songs(its.length)}${total ? " · " + AR(Math.round(total / 60)) + " دقيقة" : ""}${L.custom ? "" : " · تتحدث تلقائي"}</p>
+        <div class="plbtns"><button class="a pr" id="lpPlay">${icon("play").replace("<svg>", '<svg style="width:18px;height:18px">')}تشغيل</button><button class="b pr${D.prefs.shuffle ? " on" : ""}" id="lpShuf">${icon("shuffle").replace("<svg>", '<svg style="width:18px;height:18px">')}عشوائي ذكي</button></div></div>
+      ${D.prefs.shuffle ? `<p class="note">العشوائي الذكي ما يحط نفس الفنان ورا بعض</p>` : ""}
+      ${its.length ? `${DESK && !L.custom ? deskHead() : ""}<div class="rows" id="listRows"></div>` : `<div class="empty">${L.custom ? "القائمة فاضية. أضف لها من زر القائمة في المشغل أو بالضغط المطوّل على أي أغنية." : "ما فيه أغاني هنا بعد."}</div>`}`;
+    if (its.length) renderRows($("#listRows"), its, { handle: L.custom });
+    $("#lpPlay").onclick = () => { if (its.length) startQueue(its.map((i) => i.id), D.prefs.shuffle ? null : its[0].id, L.name); };
+    $("#lpShuf").onclick = () => { D.prefs.shuffle = !D.prefs.shuffle; saveData(); renderList(); syncShuf(); if (D.prefs.shuffle && its.length) startQueue(its.map((i) => i.id), null, L.name); };
+  }
+  $("#listMore").addEventListener("click", () => {
+    const L = listById(S.list); if (!L) return;
+    const ids = L.items.filter((x) => byId(x));
+    const custom = D.lists.find((x) => x.id === S.list);
+    openSheet(`<h3>${esc(L.name)}</h3>
+      ${ids.length ? `<button class="opt" data-a="shuf">${icon("shuffle")}<span class="flex">شغّلها عشوائي ذكي</span></button>
+      <button class="opt" data-a="next">${icon("queue")}<span class="flex">شغّلها بعد الأغنية الحالية</span></button>` : ""}
+      ${custom ? `<button class="opt" data-a="ren">${icon("pen")}<span class="flex">غيّر الاسم</span></button>
+      <button class="opt danger" data-a="del">${icon("trash")}<span class="flex">احذف القائمة</span></button><p>حذف القائمة ما يحذف الأغاني من جهازك.</p>`
+      : ids.length ? `<button class="opt" data-a="copy">${icon("plus")}<span class="flex">احفظها كقائمة خاصة فيني</span></button><p>القوائم الذكية تتحدث لحالها. النسخة الخاصة تثبت مثل ما هي وتقدر ترتبها.</p>` : ""}`);
+    $("#sheet").onclick = (e) => {
+      const a = e.target.closest("[data-a]"); if (!a) return;
+      const act = a.dataset.a;
+      if (act === "shuf") { closeSheet(); startQueue(smartShuffle(ids.slice()), null, L.name); return; }
+      if (act === "next") { closeSheet(); playNext(ids, L.name); return; }
+      if (act === "copy") {
+        const nl = { id: "l" + Date.now().toString(36), name: L.name, items: ids.slice(), created: Date.now() };
+        D.lists.unshift(nl); saveData(); closeSheet(); toast(`انحفظت «${L.name}» في قوائمك`); renderLib(); return;
+      }
+      if (act === "ren") {
+        openSheet(`<h3>اسم جديد</h3><input class="field" id="rnName" maxlength="40" value="${esc(custom.name)}"><button class="solid pr" id="rnOk">احفظ</button>`);
+        $("#rnOk").onclick = () => { const v = $("#rnName").value.trim(); if (v) { custom.name = v; saveData(); } closeSheet(); renderList(); };
+      } else if (act === "del") {
+        openSheet(`<h3>أحذف «${esc(custom.name)}»؟</h3><p>الأغاني تبقى في مكتبتك.</p><button class="solid pr" id="dlOk">احذف القائمة</button><button class="soft pr" data-x>لا، خلّها</button>`);
+        $("#dlOk").onclick = () => { D.lists = D.lists.filter((x) => x.id !== custom.id); saveData(); closeSheet(); closeOv(); renderLib(); toast("انحذفت القائمة"); };
+      }
+    };
+  });
+  function playNext(ids, from) {
+    if (!S.cur || S.mode !== "audio" || !S.queue.length) { startQueue(ids, ids[0], from); return; }
+    const add = ids.filter((x) => x !== S.cur.id);
+    const q = S.queue.filter((x) => !add.includes(x));
+    const at = q.indexOf(S.cur.id);
+    q.splice(at + 1, 0, ...add);
+    S.queue = q; S.qi = at;
+    if (has("setQueue")) N.setQueue(JSON.stringify(q), at);
+    buildStrip(); toast(`بتشتغل بعد هذي الأغنية (${AR(add.length)})`);
+  }
+
+  // drag to reorder inside a custom list
+  let rd = null;
+  document.addEventListener("pointerdown", (e) => {
+    const h = e.target.closest("[data-handle]"); if (!h) return;
+    const row = h.closest(".row"), box = row.parentElement;
+    e.preventDefault();
+    h.setPointerCapture(e.pointerId);
+    rd = { row, box, h, y0: e.clientY, rh: row.offsetHeight, start: [...box.children].indexOf(row) };
+    row.classList.add("dragging"); buzz();
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (!rd) return;
+    const dy = e.clientY - rd.y0;
+    rd.row.style.transform = `translateY(${dy}px)`;
+    const kids = [...rd.box.children], idx = kids.indexOf(rd.row);
+    const want = Math.max(0, Math.min(kids.length - 1, rd.start + Math.round(dy / rd.rh)));
+    if (want !== idx) {
+      const ref = want > idx ? kids[want].nextSibling : kids[want];
+      rd.box.insertBefore(rd.row, ref);
+      rd.y0 += (want - idx) * rd.rh; rd.start = want;
+      rd.row.style.transform = `translateY(${e.clientY - rd.y0}px)`;
+      buzz();
+    }
+  });
+  const endReorder = () => {
+    if (!rd) return;
+    rd.row.style.transform = ""; rd.row.classList.remove("dragging");
+    const L = D.lists.find((x) => x.id === S.list);
+    if (L) { const order = $$(".row", rd.box).map((r) => +r.dataset.id); L.items = order.concat(L.items.filter((x) => !order.includes(x))); saveData(); }
+    rd = null;
+  };
+  document.addEventListener("pointerup", endReorder);
+  document.addEventListener("pointercancel", endReorder);
+
+  // ---------- search ----------
+  $("#openSearch").addEventListener("click", () => { pushOv("o-search"); renderSearch(); setTimeout(() => $("#q").focus(), 250); });
+  $("#q").addEventListener("input", (e) => { S.q = e.target.value; renderSearch(); });
+  const norm = (s) => String(s || "").toLowerCase().normalize("NFKC").replace(/[ً-ْـ]/g, "").replace(/[أإآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي");
+  function renderSearch() {
+    const q = norm(S.q.trim());
+    const box = $("#sres");
+    if (!q) { box.innerHTML = `<div class="empty">دوّر على أغنية أو فنان أو قائمة، بالعربي أو الإنجليزي.</div>`; return; }
+    const hits = S.items.filter((i) => norm(`${i.title} ${i.artist} ${i.album}`).includes(q));
+    const arts = new Map();
+    for (const i of S.items) { const a = (i.artist || "").trim(); if (a && norm(a).includes(q) && !arts.has(a)) arts.set(a, i); }
+    const lists = [...D.lists.map((l) => ({ id: l.id, name: l.name, items: l.items })), ...smartLists().filter((l) => !l.artist)].filter((l) => norm(l.name).includes(q));
+    let h = "";
+    if (arts.size) h += `<div class="sec"><h2>الفنانين</h2></div><div class="achips">${[...arts.entries()].slice(0, 20).map(([a, it]) => `<button class="achip pr" data-list="a:${esc(a)}"><span class="art" style="${artStyle(it)}">${it.cover ? "" : esc(letter(a))}</span><span>${esc(a)}</span></button>`).join("")}</div>`;
+    if (lists.length) h += `<div class="sec"><h2>القوائم</h2></div><div class="smart">${lists.map((l) => `<button class="srow pr" data-list="${esc(l.id)}"><span class="sic">${icon("music")}</span><span class="tx"><b class="t">${esc(l.name)}</b><span>${songs(l.items.filter((x) => byId(x)).length)}</span></span></button>`).join("")}</div>`;
+    if (hits.length) h += `<div class="sec"><h2>الأغاني والفيديوهات</h2><span>${AR(hits.length)}</span></div><div class="rows" id="sRows"></div>`;
+    if (!h) h = `<div class="empty">ما لقيت شي بهالاسم.</div>`;
+    box.innerHTML = h;
+    S.searchHits = hits;
+    if (hits.length) renderRows($("#sRows"), hits.slice(0, 200));
+  }
+
+  // ---------- rows: tap plays, heart toggles, long press opens options ----------
+  let pressT = 0, pressed = null, longFired = false;
+  document.addEventListener("pointerdown", (e) => {
+    const r = e.target.closest(".row"); if (!r || e.button > 0 || e.target.closest("[data-fav],[data-handle]")) return;
+    longFired = false; pressed = { x: e.clientX, y: e.clientY };
+    clearTimeout(pressT);
+    pressT = setTimeout(() => { longFired = true; buzz(); itemSheet(+r.dataset.id); }, 500);
+  });
+  const cancelPress = (e) => { if (!pressed) return; if (e.type === "pointermove" && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) < 10) return; clearTimeout(pressT); pressed = null; };
+  document.addEventListener("pointermove", cancelPress, { passive: true });
+  document.addEventListener("pointerup", cancelPress);
+  document.addEventListener("pointercancel", cancelPress);
+  document.addEventListener("contextmenu", (e) => {
+    const r = e.target.closest(".row"); if (!r) return;
+    e.preventDefault();
+    if (N.win && r.dataset.id) { clearTimeout(pressT); pressed = null; longFired = true; itemSheet(+r.dataset.id); }
+  });
+  document.addEventListener("click", (e) => {
+    const f = e.target.closest("[data-fav]");
+    if (f) {
+      e.stopPropagation();
+      const id = +f.dataset.fav, on = !isFav(id);
+      setFav(id, on);
+      f.classList.toggle("on", on); f.classList.remove("hit"); void f.offsetWidth; f.classList.add("hit");
+      f.setAttribute("aria-label", on ? "شيل من المفضلة" : "أضف للمفضلة");
+      if (on) buzz();
+      if (S.cur && S.cur.id === id) syncFav();
+      if (S.chip === 3 && S.tab === "lib" && !on) setTimeout(renderLib, 400);
+      return;
+    }
+    const r = e.target.closest(".row"); if (!r) return;
+    if (longFired) { longFired = false; return; }
+    const id = +r.dataset.id;
+    const box = r.parentElement;
+    const ids = $$(".row", box).map((x) => +x.dataset.id);
+    let src = S.viewName || "كل الأغاني", queue = ids;
+    if (box.id === "libRows") queue = viewList.map((i) => i.id);
+    else if (box.id === "listRows") { const L = listById(S.list); src = L ? L.name : src; queue = L ? L.items : ids; }
+    else if (box.id === "sRows") { src = "البحث"; queue = (S.searchHits || []).map((i) => i.id); }
+    const it = byId(id);
+    if (it && it.kind === "video") queue = queue.filter((x) => byId(x)?.kind === "video");
+    else queue = queue.filter((x) => byId(x)?.kind !== "video");
+    startQueue(queue, id, src);
+  });
+
+  // options sheet for one item
+  function itemSheet(id) {
+    const it = byId(id); if (!it) return;
+    const lists = D.lists;
+    openSheet(`<div class="shead"><div class="art" style="${artStyle(it)}">${artInner(it)}</div><div class="tx"><h3 class="t">${esc(it.title)}</h3><span class="su t">${esc(it.artist || "غير معروف")} · ${esc(it.quality)}</span></div></div>
+      <button class="opt" data-a="play">${icon("play")}<span class="flex">شغّل</span></button>
+      <button class="opt${isFav(id) ? " on" : ""}" data-a="fav"><span class="heart">${icon("heart")}</span><span class="flex">${isFav(id) ? "في المفضلة" : "أضف للمفضلة"}</span></button>
+      ${it.artist ? `<button class="opt" data-a="art">${icon("user")}<span class="flex">كل أغاني ${esc(it.artist)}</span></button>` : ""}
+      <h3 style="margin-top:12px">أضف إلى قائمة</h3>
+      ${lists.map((l) => `<button class="opt${l.items.includes(id) ? " on" : ""}" data-l="${l.id}"><span class="chk">${icon("check")}</span><span class="flex t">${esc(l.name)}</span></button>`).join("")}
+      <button class="opt" data-a="new">${icon("plus")}<span class="flex">قائمة جديدة</span></button>
+      <button class="opt danger" data-a="del">${icon("trash")}<span class="flex">احذف من الجهاز</span></button>`);
+    $("#sheet").onclick = (e) => {
+      const l = e.target.closest("[data-l]");
+      if (l) { toggleInList(l.dataset.l, id); l.classList.toggle("on"); return; }
+      const a = e.target.closest("[data-a]"); if (!a) return;
+      const act = a.dataset.a;
+      if (act === "play") { closeSheet(); const q = it.kind === "video" ? [id] : viewList.filter((x) => x.kind !== "video").map((x) => x.id); startQueue(q.includes(id) ? q : [id], id, S.viewName); }
+      else if (act === "fav") { setFav(id, !isFav(id)); a.classList.toggle("on"); a.querySelector(".flex").textContent = isFav(id) ? "في المفضلة" : "أضف للمفضلة"; refreshHearts(); }
+      else if (act === "art") { closeSheet(); openList("a:" + it.artist.trim()); }
+      else if (act === "new") { closeSheet(); setTimeout(() => newListSheet(id), 340); }
+      else if (act === "del") deleteSheet(it);
+    };
+  }
+  function toggleInList(lid, id) {
+    const L = D.lists.find((x) => x.id === lid); if (!L) return;
+    if (L.items.includes(id)) L.items = L.items.filter((x) => x !== id); else { L.items.push(id); buzz(); }
+    saveData();
+  }
+  function deleteSheet(it) {
+    openSheet(`<h3>أحذف «${esc(it.title)}»؟</h3><p>ينحذف الملف من الجهاز، وما يرجع إلا لو حمّلته مرة ثانية.</p><button class="solid pr" id="delOk">احذف</button><button class="soft pr" data-x>لا، خلّه</button>`);
+    $("#delOk").onclick = () => {
+      closeSheet();
+      if (S.mode === "video" && S.cur && S.cur.id === it.id) stopVideo();
+      if (N.remove(it.id)) {
+        setFav(it.id, false);
+        D.lists.forEach((l) => { l.items = l.items.filter((x) => x !== it.id); });
+        delete D.fx[it.id]; saveData();
+        toast("انحذف"); loadLibrary();
+      }
+    };
+  }
+  const refreshHearts = () => { $$("[data-fav]").forEach((f) => { const on = isFav(+f.dataset.fav); f.classList.toggle("on", on); }); syncFav(); };
+
+  // ---------- sheets and overlays ----------
+  let sheetOn = false;
+  function openSheet(html) { const s = $("#sheet"); s.innerHTML = `<div class="grab"></div>${html}`; s.onclick = null; s.scrollTop = 0; s.classList.add("on"); $("#scrim").classList.add("on"); sheetOn = true; }
+  function closeSheet() { $("#sheet").classList.remove("on"); $("#scrim").classList.remove("on"); sheetOn = false; const a = document.activeElement; if (a && a.blur) a.blur(); }
+  $("#scrim").addEventListener("click", closeSheet);
+  $("#sheet").addEventListener("click", (e) => { if (e.target.closest("[data-x]")) closeSheet(); }, true);
+  function pushOv(id) { const el = $("#" + id); if (!S.overlays.includes(id)) S.overlays.push(id); el.classList.add("on"); document.body.classList.add("ovl"); }
+  function closeOv() {
+    const id = S.overlays.pop(); if (!id) return;
+    $("#" + id).classList.remove("on");
+    if (id === "o-list") S.list = null;
+    if (!S.overlays.length) document.body.classList.remove("ovl");
+  }
+  $$("[data-close]").forEach((b) => b.addEventListener("click", closeOv));
+
+  // ---------- tabs ----------
+  function showTab(t) {
+    while (S.overlays.length) closeOv();
+    S.tab = t;
+    $$(".page").forEach((p) => p.classList.toggle("on", p.id === "p-" + t));
+    const i = ["lib", "dl", "set"].indexOf(t);
+    $$("#dock button").forEach((b) => { const on = b.dataset.tab === t; b.classList.toggle("on", on); b.setAttribute("aria-current", on ? "page" : "false"); });
+    $("#dock .ind").style.right = `calc(6px + ${i} * (100% - 12px) / 3)`;
+    if (t === "dl") loadJobs();
+    if (t === "set") { renderSettings(); if (has("engineVersion")) N.engineVersion(); }
+  }
+  $("#dock").addEventListener("click", (e) => { const b = e.target.closest("[data-tab]"); if (b) showTab(b.dataset.tab); });
+
+  // ---------- playing ----------
+  const video = document.createElement("video");
+  video.playsInline = true; video.preload = "auto";
+  function startQueue(ids, startId, from) {
+    if (!ids.length) return;
+    let q = ids.slice();
+    if (D.prefs.shuffle) q = smartShuffle(q, startId);
+    const id = startId != null ? startId : q[0];
+    S.from = from || "كل الأغاني";
+    play(id, q);
+  }
+  function play(id, queue) {
+    const it = byId(id); if (!it) return;
+    if (queue && queue.length) S.queue = queue;
+    if (!S.queue.includes(id)) S.queue = [id];
+    S.qi = S.queue.indexOf(id);
+    S.auto = false;
+    if (it.kind === "video") {
+      if (S.ps.playing) N.pause();
+      S.mode = "video";
+      video.src = N.mediaUrl(id);
+      video.play().catch(() => {});
+      setNow(it);
+      openPlayer();
+    } else {
+      if (S.mode === "video") stopVideo(true);
+      S.mode = "audio";
+      N.play(JSON.stringify(S.queue), S.qi);
+      S.ps = { ...S.ps, id, playing: true, pos: 0, loading: true };
+      setNow(it);
+      startPoll();
+    }
+  }
+  function stopVideo(keep) {
+    video.pause(); video.removeAttribute("src"); video.load();
+    if (!keep) { S.cur = null; S.mode = "audio"; closePlayer(); $("#mini").hidden = true; }
+  }
+  const isPaused = () => S.mode === "video" ? video.paused : !S.ps.playing;
+  const pos = () => S.mode === "video" ? video.currentTime || 0 : (S.ps.pos || 0);
+  const dur = () => S.mode === "video" ? (isFinite(video.duration) ? video.duration : S.cur?.duration || 0) : (S.ps.dur || S.cur?.duration || 0);
+  const toggle = () => {
+    if (!S.cur) return;
+    if (S.mode === "video") { video.paused ? video.play().catch(() => {}) : video.pause(); }
+    else { N.toggle(); S.ps.playing = !S.ps.playing; sync(); }
+  };
+  const step = (d) => {
+    const i = S.qi + d;
+    if (d < 0 && pos() > 4) { seekTo(0); return; }
+    if (i < 0 || i >= S.queue.length) { if (d > 0 && D.prefs.repeat === 1 && S.queue.length) jumpTo(0); return; }
+    jumpTo(i);
+  };
+  const jumpTo = (i) => { if (S.queue[i] == null) return; const it = byId(S.queue[i]); if (S.mode === "video" || (it && it.kind === "video")) play(S.queue[i]); else { S.qi = i; N.jump(i); S.ps.pos = 0; setNow(it); } };
+  const seekTo = (sec) => { if (S.mode === "video") video.currentTime = sec; else { N.seek(sec); S.ps.pos = sec; } placeKnob(); };
+
+  video.addEventListener("ended", () => { if (D.prefs.repeat === 2) { video.currentTime = 0; video.play(); } else step(1); });
+  video.addEventListener("error", () => { if (video.getAttribute("src") && S.mode === "video") toast("ما قدرت أشغّل هالفيديو هنا."); });
+  ["play", "pause", "loadedmetadata", "seeked"].forEach((ev) => video.addEventListener(ev, sync));
+  video.addEventListener("timeupdate", () => { if (S.mode === "video") { placeKnob(); miniRing(); } });
+
+  function setNow(it) {
+    const changed = !S.cur || S.cur.id !== it.id;
+    S.cur = it;
+    $("#mini").hidden = false;
+    $("#miniArt").setAttribute("style", artStyle(it)); $("#miniArt").innerHTML = artInner(it);
+    $("#miniT").textContent = it.title;
+    $$(".row.cur").forEach((r) => r.classList.remove("cur"));
+    $$(`.row[data-id="${it.id}"]`).forEach((r) => r.classList.add("cur"));
+    $("#pT").textContent = it.title; $("#pA").textContent = [it.artist || "غير معروف", it.album].filter(Boolean).join(" · ");
+    $("#pFrom").textContent = S.from;
+    const cov = $("#pCover");
+    if (it.kind === "video") {
+      cov.className = "cover vid"; cov.removeAttribute("style"); cov.innerHTML = "";
+      cov.appendChild(video);
+      cov.insertAdjacentHTML("beforeend", `<button class="fs pr" id="vFull" aria-label="ملء الشاشة">${icon("full").replace("<svg>", '<svg style="width:20px;height:20px">')}</button>`);
+      $("#vFull").onclick = () => { (video.requestFullscreen || video.webkitEnterFullscreen || (() => {})).call(video); };
+    } else {
+      if (video.parentNode === cov) cov.removeChild(video);
+      cov.className = "cover"; cov.setAttribute("style", artStyle(it)); cov.innerHTML = artInner(it) + `<span class="fxb" id="fxb" hidden></span>`;
+    }
+    syncFav();
+    if (changed) { applyPalette(it); applySongFx(it); if (lyrOn) loadLyrics(); resumeCheck(it); }
+    updateFxBadge();
+    buildStrip();
+    sync();
+  }
+
+  function sync() {
+    const p = isPaused();
+    document.body.classList.toggle("still", (p && !(S.mode === "audio" && S.ps.loading)) || document.hidden);
+    const use = `#i-${p ? "play" : "pause"}`;
+    $("#miniPlay use").setAttribute("href", use); $("#pPlay use").setAttribute("href", use); $("#lPlay use").setAttribute("href", use);
+    const lab = p ? "تشغيل" : "إيقاف مؤقت";
+    $("#miniPlay").setAttribute("aria-label", lab); $("#pPlay").setAttribute("aria-label", lab); $("#lPlay").setAttribute("aria-label", lab);
+    $("#mini").classList.toggle("loading", !!(S.mode === "audio" && S.ps.loading));
+    buildStrip(); placeKnob(); miniRing();
+  }
+  function miniRing() { const d = dur(); $("#miniRing").style.strokeDashoffset = String(125.66 * (1 - (d ? Math.min(1, pos() / d) : 0))); }
+
+  $("#miniPlay").addEventListener("click", toggle);
+  $("#miniNext").addEventListener("click", () => step(1));
+  $("#miniArt").addEventListener("click", openPlayer);
+  $("#miniTx").addEventListener("click", openPlayer);
+  $("#pPlay").addEventListener("click", toggle);
+  $("#lPlay").addEventListener("click", toggle);
+  $("#pPrev").addEventListener("click", () => step(-1));
+  $("#pNext").addEventListener("click", () => step(1));
+  $("#pClose").addEventListener("click", closePlayer);
+
+  let playerOn = false;
+  function openPlayer() { if (!S.cur) return; playerOn = true; $("#player").classList.add("on"); $("#player").setAttribute("aria-hidden", "false"); document.body.classList.add("full"); sync(); }
+  function closePlayer() { playerOn = false; $("#player").classList.remove("on"); $("#player").setAttribute("aria-hidden", "true"); document.body.classList.remove("full"); }
+  // ---------- swipes: down closes the player, sideways goes back from a list, sideways on the cover changes song ----------
+  (() => {
+    let g = null;
+    const layer = (t) => {
+      if (sheetOn) return null;
+      if ($("#studio").classList.contains("on")) return t.closest(".st-hd") ? { el: $("#studio"), dir: "down", close: () => $("#studio").classList.remove("on") } : null;
+      if (lyrOn) return t.closest(".lhd") ? { el: $("#lyr"), dir: "down", close: () => { lyrOn = false; $("#lyr").classList.remove("on"); } } : null;
+      if (playerOn) {
+        if (t.closest(".seek,.qsw,.tools,.trans,.fs,video")) return null;
+        if (t.closest("#pCover") && S.queue.length > 1) return { el: $("#player"), dir: "any", cover: true, close: closePlayer };
+        return { el: $("#player"), dir: "down", close: closePlayer };
+      }
+      if (S.overlays.length) {
+        if (t.closest("input,textarea,[data-handle],.chips,.hscroll")) return null;
+        return { el: $("#" + S.overlays[S.overlays.length - 1]), dir: "side", close: closeOv };
+      }
+      return null;
+    };
+    document.addEventListener("touchstart", (e) => {
+      g = null;
+      if (e.touches.length !== 1) return;
+      const L = layer(e.target); if (!L) return;
+      const t = e.touches[0];
+      g = { ...L, x0: t.clientX, y0: t.clientY, t0: Date.now(), lock: null, dx: 0, dy: 0 };
+    }, { passive: true });
+    document.addEventListener("touchmove", (e) => {
+      if (!g) return;
+      const t = e.touches[0]; g.dx = t.clientX - g.x0; g.dy = t.clientY - g.y0;
+      if (!g.lock) {
+        if (Math.hypot(g.dx, g.dy) < 12) return;
+        const side = Math.abs(g.dx) > Math.abs(g.dy) * 1.3;
+        if (g.cover) g.lock = side ? "cover" : g.dy > 0 ? "down" : "none";
+        else if (g.dir === "down") g.lock = !side && g.dy > 0 ? "down" : "none";
+        else g.lock = side ? "side" : "none";
+        if (g.lock === "down" && g.el.scrollTop > 0) g.lock = "none";
+        if (g.lock === "none") { g = null; return; }
+        g.el.classList.add("swiping");
+      }
+      if (g.lock === "down") g.el.style.transform = `translateY(${Math.max(0, g.dy)}px)`;
+      else if (g.lock === "side") { g.el.style.transform = `translateX(${g.dx}px)`; g.el.style.opacity = String(Math.max(0.3, 1 - Math.abs(g.dx) / 500)); }
+      else if (g.lock === "cover") { const c = $("#pCover"); c.style.transition = "none"; c.style.transform = `translateX(${g.dx * 0.6}px) rotate(${g.dx / 60}deg)`; }
+    }, { passive: true });
+    const end = () => {
+      if (!g || !g.lock) { g = null; return; }
+      const G = g; g = null;
+      const fast = Date.now() - G.t0 < 260;
+      G.el.classList.remove("swiping");
+      if (G.lock === "cover") {
+        const c = $("#pCover"); c.style.transition = ""; c.style.transform = "";
+        if (Math.abs(G.dx) > 70 || (fast && Math.abs(G.dx) > 35)) { buzz(); switchTo(S.qi + (G.dx < 0 ? 1 : -1)); }
+        return;
+      }
+      const far = G.lock === "down" ? G.dy > 110 || (fast && G.dy > 50) : Math.abs(G.dx) > 90 || (fast && Math.abs(G.dx) > 45);
+      if (far) {
+        G.el.style.transition = "transform 200ms ease, opacity 200ms ease";
+        G.el.style.transform = G.lock === "down" ? "translateY(100%)" : `translateX(${G.dx > 0 ? 100 : -100}%)`;
+        G.el.style.opacity = G.lock === "side" ? "0" : "";
+        setTimeout(() => { G.close(); G.el.style.transition = ""; G.el.style.transform = ""; G.el.style.opacity = ""; }, 190);
+      } else { G.el.style.transform = ""; G.el.style.opacity = ""; }
+    };
+    document.addEventListener("touchend", end);
+    document.addEventListener("touchcancel", end);
+  })();
+
+  // favourites + add to list in the player
+  function syncFav() {
+    const b = $("#pFav"); if (!S.cur) return;
+    const on = isFav(S.cur.id);
+    b.classList.toggle("on", on); b.setAttribute("aria-label", on ? "شيل من المفضلة" : "أضف للمفضلة");
+  }
+  $("#pFav").addEventListener("click", () => {
+    if (!S.cur) return;
+    const on = !isFav(S.cur.id); setFav(S.cur.id, on);
+    const b = $("#pFav"); b.classList.remove("hit"); void b.offsetWidth; b.classList.add("hit");
+    if (on) buzz();
+    refreshHearts();
+  });
+  $("#pAdd").addEventListener("click", () => { if (S.cur) addSheet(S.cur.id); });
+  function addSheet(id) {
+    const it = byId(id);
+    openSheet(`<h3>أضف «${esc(it.title)}» إلى</h3>
+      ${D.lists.map((l) => `<button class="opt${l.items.includes(id) ? " on" : ""}" data-l="${l.id}"><span class="chk">${icon("check")}</span><span class="flex t">${esc(l.name)}</span></button>`).join("") || `<p>ما عندك قوائم بعد.</p>`}
+      <button class="opt" data-a="new">${icon("plus")}<span class="flex">قائمة جديدة</span></button>
+      <button class="solid pr" data-x>تم</button>`);
+    $("#sheet").onclick = (e) => {
+      const l = e.target.closest("[data-l]"); if (l) { toggleInList(l.dataset.l, id); l.classList.toggle("on"); return; }
+      if (e.target.closest('[data-a="new"]')) { closeSheet(); setTimeout(() => newListSheet(id), 340); }
+    };
+  }
+  $("#pMore").addEventListener("click", () => { if (S.cur) itemSheet(S.cur.id); });
+
+  // shuffle + repeat
+  function syncShuf() { $("#pShuf").classList.toggle("on", !!D.prefs.shuffle); }
+  $("#pShuf").addEventListener("click", () => {
+    D.prefs.shuffle = !D.prefs.shuffle; saveData(); syncShuf();
+    if (S.cur && S.queue.length > 1 && S.mode === "audio") {
+      const rest = S.queue.slice();
+      const q = D.prefs.shuffle ? smartShuffle(rest, S.cur.id) : (S.orig || rest);
+      if (D.prefs.shuffle) S.orig = rest;
+      const at = Math.max(0, q.indexOf(S.cur.id));
+      S.queue = q; S.qi = at;
+      if (has("setQueue")) N.setQueue(JSON.stringify(q), at);   // same song keeps playing from where it is
+      else { const keep = pos(); N.play(JSON.stringify(q), at); setTimeout(() => { if (keep > 2) N.seek(keep); }, 900); }
+      buildStrip();
+    }
+    toast(D.prefs.shuffle ? "خلط ذكي: ما يكرر نفس الفنان ورا بعض" : "رجع الترتيب العادي", 2200);
+  });
+  function syncRep() { const r = D.prefs.repeat; $("#pRep").classList.toggle("on", r > 0); $("#repOne").textContent = r === 2 ? "١" : ""; $("#pRep").setAttribute("aria-label", ["تكرار مطفي", "تكرار القائمة", "تكرار الأغنية"][r]); }
+  $("#pRep").addEventListener("click", () => { D.prefs.repeat = (D.prefs.repeat + 1) % 3; saveData(); syncRep(); toast(["التكرار مطفي", "يكرر القائمة", "يكرر هذي الأغنية"][D.prefs.repeat], 1800); });
+
+  // ---------- seek bar (moves inside the song) and the song strip above it (switches songs) ----------
+  const seekEl = $("#seek"), trk = $("#trk"), qsw = $("#qsw");
+  let drag = null, hot = 2, qdrag = null;
+  function buildStrip() {
+    const out = [];
+    for (let d = -2; d <= 2; d++) {
+      const it = byId(S.queue[S.qi + d]);
+      const cls = [d === 0 ? "mid" : "", (qdrag ? hot === d + 2 : d === 0) ? "hot" : "", it ? "" : "no"].join(" ");
+      out.push(`<div class="${cls}" data-d="${d}" dir="auto">${it ? esc(it.title) : ""}</div>`);
+    }
+    $("#strip").innerHTML = out.join("");
+    qsw.classList.toggle("off", !(S.cur && S.queue.length > 1));
+  }
+  const W = () => trk.clientWidth || 1;
+  const setKnob = (x) => { $("#knob").style.left = x + "px"; };
+  function placeKnob() {
+    if (drag) return;
+    const d = dur(), p = d ? Math.min(1, pos() / d) : 0;
+    setKnob(p * W()); $("#fill").style.width = p * 100 + "%";
+    $("#tCur").textContent = fmt(pos()); $("#tLeft").textContent = "-" + fmt(Math.max(0, d - pos()));
+    if (!qdrag) $("#tHint").textContent = "";
+    if (lyrOn) tickLyrics();
+  }
+  const xOf = (e) => { const r = trk.getBoundingClientRect(); return Math.min(r.width, Math.max(0, e.clientX - r.left)); };
+  seekEl.addEventListener("pointerdown", (e) => {
+    if (!S.cur) return;
+    seekEl.setPointerCapture(e.pointerId);
+    drag = {}; seekEl.classList.add("drag"); moveTo(e);
+  });
+  seekEl.addEventListener("pointermove", (e) => { if (drag) moveTo(e); });
+  function moveTo(e) {
+    const x = xOf(e), p = x / W(), t = p * dur();
+    setKnob(x);
+    $("#fill").style.width = p * 100 + "%";
+    $("#bubble").style.left = x + "px"; $("#bubble").textContent = fmt(t);
+    $("#tCur").textContent = fmt(t); $("#tHint").textContent = "افلت عشان يكمل من هنا";
+  }
+  seekEl.addEventListener("pointerup", (e) => {
+    if (!drag) return;
+    drag = null; seekEl.classList.remove("drag");
+    if (dur()) seekTo((xOf(e) / W()) * dur());
+    placeKnob();
+  });
+  seekEl.addEventListener("pointercancel", () => { drag = null; seekEl.classList.remove("drag"); placeKnob(); });
+
+  // the strip: tap a song, or slide along it and let go
+  const slotAt = (x) => {
+    const kids = [...$("#strip").children]; let best = 2, bd = 1e9;
+    kids.forEach((s, k) => { if (s.classList.contains("no")) return; const r = s.getBoundingClientRect(), c = r.left + r.width / 2, dd = Math.abs(c - x); if (dd < bd) { bd = dd; best = k; } });
+    return best;
+  };
+  qsw.addEventListener("pointerdown", (e) => {
+    if (!S.cur || qsw.classList.contains("off")) return;
+    qsw.setPointerCapture(e.pointerId);
+    qdrag = { x: e.clientX, moved: false }; hot = slotAt(e.clientX); qsw.classList.add("drag"); markHot();
+  });
+  qsw.addEventListener("pointermove", (e) => {
+    if (!qdrag) return;
+    if (Math.abs(e.clientX - qdrag.x) > 6) qdrag.moved = true;
+    const k = slotAt(e.clientX); if (k !== hot) { hot = k; buzz(); markHot(); }
+  });
+  function markHot() {
+    [...$("#strip").children].forEach((s, k) => s.classList.toggle("hot", k === hot));
+    $("#tHint").textContent = hot === 2 ? "" : "افلت عشان تشغّلها";
+  }
+  const endQ = (go) => {
+    if (!qdrag) return;
+    qdrag = null; qsw.classList.remove("drag");
+    if (go && hot !== 2) { buzz(); switchTo(S.qi + hot - 2); }
+    hot = 2; buildStrip(); placeKnob();
+  };
+  qsw.addEventListener("pointerup", () => endQ(true));
+  qsw.addEventListener("pointercancel", () => endQ(false));
+  function switchTo(i) {
+    if (S.queue[i] == null) return;
+    jumpTo(i);
+    if (S.mode === "audio") { S.ps.playing = true; sync(); }
+  }
+  new ResizeObserver(placeKnob).observe(trk);
+
+  // ---------- reading the native player ----------
+  let pollT = 0;
+  function readPlayer() {
+    const st = J(N.player(), {});
+    const prev = S.ps;
+    S.ps = st;
+    if (S.mode !== "audio") return;
+    if (!st.id) {
+      if (S.cur && S.cur.kind === "audio" && !st.loading) { S.cur = null; $("#mini").hidden = true; closePlayer(); }
+      return;
+    }
+    if (st.qgen !== S.qgen) { S.qgen = st.qgen; const q = J(N.queue(), []); if (q.length) S.queue = q; }
+    // repeat: one song again, or the whole list from the top
+    if (prev.id && prev.id !== st.id && D.prefs.repeat === 2 && prev.dur && prev.pos > prev.dur - 2.5) { const i = S.queue.indexOf(prev.id); if (i >= 0) { N.jump(i); return; } }
+    if (D.prefs.repeat === 1 && prev.playing && !st.playing && st.index === S.queue.length - 1 && prev.dur && prev.pos > prev.dur - 2.5 && st.pos < 1) { N.jump(0); return; }
+    if (st.sleepEnd === false && prev.sleepEnd && !st.playing) toast("وقّفت مع نهاية الأغنية مثل ما طلبت", 3500);
+    if (!S.cur || S.cur.id !== st.id) {
+      const it = byId(st.id);
+      if (it) { S.qi = st.index >= 0 && S.queue[st.index] === st.id ? st.index : S.queue.indexOf(st.id); setNow(it); }
+    } else if (S.queue[st.index] === st.id && S.qi !== st.index) { S.qi = st.index; buildStrip(); }
+    if (st.error && st.error !== S.lastErr) toast(st.error);
+    S.lastErr = st.error;
+    sleepLabel();
+    updateFxBadge();
+    if (S.cur && dur() > 480 && st.playing) { D.resume[S.cur.id] = Math.floor(st.pos); if (Math.floor(st.pos) % 10 === 0) saveData(); }
+    sync();
+  }
+  function startPoll() {
+    clearInterval(pollT);
+    pollT = setInterval(() => { if (document.hidden || !S.cur || S.mode !== "audio") return; if (!drag) readPlayer(); }, 300);
+  }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { readPlayer(); loadJobs(); } sync(); });
+
+  // long songs carry on from where he stopped
+  function resumeCheck(it) {
+    const at = D.resume[it.id];
+    if (!at || !(it.duration > 480) || at < 20 || at > it.duration - 30) return;
+    setTimeout(() => { if (S.cur && S.cur.id === it.id && pos() < 5) { seekTo(at); toast(`كملت من ${fmt(at)} حيث وقفت`, 2600); } }, 900);
+  }
+
+  // ---------- colour from the cover, like Apple Music ----------
+  function palFromImage(url, done) {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const c = document.createElement("canvas"); c.width = c.height = 28;
+        const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(img, 0, 0, 28, 28);
+        const d = x.getImageData(0, 0, 28, 28).data, buckets = new Map();
+        for (let i = 0; i < d.length; i += 4) {
+          const r = d[i], g = d[i + 1], b = d[i + 2];
+          const [h, s, l] = hsl(r, g, b);
+          if (l < 0.08 || l > 0.95) continue;
+          const k = Math.round(h / 24) + "-" + Math.round(s * 3);
+          const B = buckets.get(k) || { n: 0, r: 0, g: 0, b: 0, s: 0 };
+          B.n++; B.r += r; B.g += g; B.b += b; B.s += s; buckets.set(k, B);
+        }
+        const arr = [...buckets.values()].map((B) => ({ c: [B.r / B.n, B.g / B.n, B.b / B.n], w: B.n * (0.35 + B.s / B.n) })).sort((a, b) => b.w - a.w);
+        if (!arr.length) { done(null); return; }
+        const pick = [arr[0]];
+        for (const a of arr) { if (pick.length >= 3) break; if (pick.every((p) => dist(p.c, a.c) > 60)) pick.push(a); }
+        while (pick.length < 3) pick.push(pick[pick.length - 1]);
+        const tone = (rgb, L, S0) => { let [h, s] = hsl(...rgb); s = Math.min(0.85, Math.max(S0, s * 1.15)); return hslStr(h, s, L); };
+        const [h0, s0] = hsl(...pick[0].c);
+        done([tone(pick[0].c, 0.42, 0.35), tone(pick[1].c, 0.26, 0.3), tone(pick[2].c, 0.5, 0.35), hslStr(h0, Math.min(0.6, s0), 0.07)]);
+      } catch (_) { done(null); }
+    };
+    img.onerror = () => done(null);
+    img.src = url;
+  }
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  function hsl(r, g, b) { r /= 255; g /= 255; b /= 255; const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2; let h = 0, s = 0;
+    if (mx !== mn) { const d = mx - mn; s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn); h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; h *= 60; } return [h, s, l]; }
+  const hslStr = (h, s, l) => `hsl(${Math.round(h)} ${Math.round(s * 100)}% ${Math.round(l * 100)}%)`;
+  function fallbackPal(it) { const base = tint(it.artist || it.title); const rgb = [1, 3, 5].map((i) => parseInt(base.substr(i, 2), 16)); const [h, s] = hsl(...rgb);
+    return [hslStr(h, Math.max(0.45, s), 0.4), hslStr((h + 20) % 360, Math.max(0.4, s), 0.24), hslStr((h + 340) % 360, Math.max(0.45, s), 0.5), hslStr(h, 0.5, 0.07)]; }
+  function setPal(p) { for (const el of [$("#pbg"), $("#lbg")]) { el.style.setProperty("--b1", p[0]); el.style.setProperty("--b2", p[1]); el.style.setProperty("--b3", p[2]); el.style.setProperty("--base", p[3]); } }
+  function applyPalette(it) {
+    const cached = S.pal.get(it.id);
+    if (cached) { setPal(cached); return; }
+    setPal(fallbackPal(it));
+    if (it.cover) palFromImage(it.cover, (p) => { if (!p) return; S.pal.set(it.id, p); if (S.cur && S.cur.id === it.id) setPal(p); });
+  }
+
+  // ---------- queue ----------
+  $("#tQue").addEventListener("click", () => {
+    if (!S.cur) return;
+    const rows = S.queue.map((id, i) => { const it = byId(id); if (!it) return ""; return `<button class="qrow${i === S.qi ? " cur" : ""}${i < S.qi ? " past" : ""}" data-qi="${i}"><span class="art" style="${artStyle(it)}">${artInner(it)}</span><span class="tx"><span class="ti t" dir="auto">${esc(it.title)}</span><span class="su t" dir="auto">${esc(it.artist || "")}</span></span><span class="su" style="direction:ltr">${fmt(it.duration)}</span></button>`; }).join("");
+    openSheet(`<h3>الطابور · ${songs(S.queue.length)}</h3><p style="margin-top:0">يعزف من ${esc(S.from)}${D.prefs.shuffle ? " · خلط ذكي" : ""}</p>${rows}`);
+    const cur = $(".qrow.cur", $("#sheet")); if (cur) setTimeout(() => cur.scrollIntoView({ block: "center" }), 50);
+    $("#sheet").onclick = (e) => { const r = e.target.closest("[data-qi]"); if (!r) return; closeSheet(); jumpTo(+r.dataset.qi); };
+  });
+
+  // ---------- sleep timer ----------
+  $("#tSlp").addEventListener("click", () => {
+    const on = S.ps.sleepAt > 0 || S.ps.sleepEnd;
+    openSheet(`<h3>مؤقت النوم</h3><p style="margin-top:0">${on ? sleepText() : "يوقف التشغيل لحاله بعد الوقت اللي تختاره"}</p>
+      ${[15, 30, 45, 60, 90].map((m) => `<button class="opt" data-m="${m}">${icon("moon")}<span class="flex">بعد ${AR(m)} دقيقة</span></button>`).join("")}
+      <button class="opt" data-m="-1">${icon("music")}<span class="flex">مع نهاية هذي الأغنية</span></button>
+      ${on ? `<button class="opt danger" data-m="0">${icon("x")}<span class="flex">ألغِ المؤقت</span></button>` : ""}`);
+    $("#sheet").onclick = (e) => {
+      const b = e.target.closest("[data-m]"); if (!b) return;
+      const m = +b.dataset.m; closeSheet();
+      if (has("sleep") && S.mode === "audio") N.sleep(m);
+      else if (S.mode === "video") { clearTimeout(S.vSleep); if (m > 0) S.vSleep = setTimeout(() => video.pause(), m * 60000); }
+      S.ps.sleepAt = m > 0 ? Date.now() + m * 60000 : 0; S.ps.sleepEnd = m < 0;
+      toast(m === 0 ? "انلغى المؤقت" : m < 0 ? "بيوقف مع نهاية الأغنية" : `بيوقف بعد ${AR(m)} دقيقة`);
+      sleepLabel();
+    };
+  });
+  const sleepText = () => S.ps.sleepEnd ? "بيوقف مع نهاية الأغنية" : `باقي ${AR(Math.max(1, Math.ceil((S.ps.sleepAt - Date.now()) / 60000)))} دقيقة ويوقف`;
+  function sleepLabel() {
+    const on = S.ps.sleepAt > Date.now() || S.ps.sleepEnd;
+    $("#tSlp").classList.toggle("on", !!on);
+    $("#slpTxt").textContent = !on ? "مؤقت النوم" : S.ps.sleepEnd ? "نهاية الأغنية" : `${AR(Math.max(1, Math.ceil((S.ps.sleepAt - Date.now()) / 60000)))} د`;
+  }
+
+  // ---------- studio ----------
+  const PLAIN = { speed: 1, pitch: 0, reverb: 0, bass: 0, treble: 0, eightD: 0, lofi: 0, linked: false };
+  const BUILT = [
+    { id: "orig", name: "الأصلي", v: { ...PLAIN } },
+    { id: "slow", name: "بطيء وصدى", v: { speed: 0.85, pitch: -2.8, reverb: 40, bass: 3, treble: -2, eightD: 0, lofi: 0, linked: true } },
+    { id: "night", name: "سهرة", v: { speed: 0.92, pitch: -1.4, reverb: 25, bass: 4, treble: 0, eightD: 0, lofi: 0, linked: true } },
+    { id: "fast", name: "سريع", v: { speed: 1.25, pitch: 3.9, reverb: 0, bass: 0, treble: 2, eightD: 0, lofi: 0, linked: true } },
+    { id: "d8", name: "دوران 8D", v: { speed: 1, pitch: 0, reverb: 20, bass: 1, treble: 0, eightD: 60, lofi: 0, linked: false } },
+    { id: "lofi", name: "لو-فاي", v: { speed: 0.95, pitch: -0.9, reverb: 15, bass: 2, treble: -6, eightD: 0, lofi: 60, linked: true } },
+  ];
+  const isPlain = (v) => !v || ["speed", "pitch", "reverb", "bass", "treble", "eightD", "lofi"].every((k) => Math.abs((v[k] ?? PLAIN[k]) - PLAIN[k]) < 0.001);
+  const toNative = (v) => ({ speed: v.speed, pitch: v.linked ? 12 * Math.log2(v.speed) : v.pitch, bass: v.bass, treble: v.treble,
+    reverb: v.reverb <= 0 ? 0 : v.reverb < 34 ? 1 : v.reverb < 67 ? 2 : 3, lofi: v.lofi > 0, eightD: v.eightD > 0 });
+  let stu = { v: { ...PLAIN }, ab: false, preset: "orig" };
+  function applySongFx(it) {
+    const v = it.kind === "audio" ? D.fx[it.id] : null;
+    stu = { v: { ...PLAIN, ...(v || {}) }, ab: false, preset: v ? (v.preset || "") : "orig" };
+    pushFx();
+  }
+  function pushFx() {
+    if (S.mode === "video") { video.playbackRate = stu.ab ? 1 : stu.v.speed; video.preservesPitch = !stu.v.linked; return; }
+    if (has("fx")) N.fx(JSON.stringify(toNative(stu.ab ? PLAIN : stu.v)));
+    updateFxBadge();
+  }
+  function fxName(v) {
+    if (isPlain(v)) return "";
+    const p = [...BUILT, ...D.presets].find((x) => x.id === v.preset);
+    if (p) return p.name;
+    return v.speed !== 1 ? `${v.speed < 1 ? "بطيء" : "سريع"} ${AR(v.speed.toFixed(2).replace(".", "٫"))}×` : "معدّلة";
+  }
+  function updateFxBadge() {
+    if (!S.cur) return;
+    const v = S.cur.kind === "audio" ? D.fx[S.cur.id] : null, n = v && !stu.ab ? fxName(v) : "";
+    const b = $("#fxb"); if (b) { b.hidden = !n; b.textContent = n; }
+    $("#miniS").innerHTML = esc(S.cur.artist || "غير معروف") + (n ? ` · <span class="sp">${esc(n)}</span>` : "");
+    $("#tStu").classList.toggle("on", !!n);
+  }
+  const ROWS = [
+    ["speed", "السرعة", 0.5, 1.5, 0.01, 1, (x) => x.toFixed(2) + "×"],
+    ["pitch", "الطبقة", -12, 12, 0.1, 0, (x) => (x > 0 ? "+" : "") + x.toFixed(1) + " st"],
+    ["reverb", "الصدى", 0, 100, 1, 0, (x) => Math.round(x) + "%"],
+    ["bass", "الجهير", -12, 12, 1, 0, (x) => (x > 0 ? "+" : "") + Math.round(x) + " dB"],
+    ["treble", "الحدة", -12, 12, 1, 0, (x) => (x > 0 ? "+" : "") + Math.round(x) + " dB"],
+    ["eightD", "الدوران 8D", 0, 100, 1, 0, (x) => x ? Math.round(x) + "%" : "مطفي"],
+    ["lofi", "لو-فاي", 0, 100, 1, 0, (x) => x ? Math.round(x) + "%" : "مطفي"],
+  ];
+  function renderStudio() {
+    const it = S.cur; if (!it) return;
+    $("#sSong").textContent = `${it.title} · ${it.artist || "غير معروف"}`;
+    const v = stu.ab ? PLAIN : stu.v;
+    $("#sAB").textContent = stu.ab ? "تسمع: الأصلي" : "تسمع: المعدّل"; $("#sAB").classList.toggle("on", stu.ab);
+    const all = [...BUILT, ...D.presets.map((p) => ({ ...p, mine: true }))];
+    $("#sPresets").innerHTML = all.map((p) => `<button class="pr${p.mine ? " mine" : ""}${stu.preset === p.id ? " on" : ""}" data-p="${p.id}">${p.mine ? "★ " : ""}${esc(p.name)}</button>`).join("");
+    $("#sLink").classList.toggle("on", !!stu.v.linked);
+    $("#sRows").innerHTML = ROWS.map(([k, label, a, b, st, z, f]) => {
+      let x = k === "pitch" && v.linked ? 12 * Math.log2(v.speed) : v[k];
+      const pc = (y) => ((y - a) / (b - a)) * 100, p = pc(x), zp = pc(z), on = Math.abs(x - z) > 0.001, lock = k === "pitch" && v.linked;
+      return `<div class="slr${on ? " on" : ""}${lock ? " lock" : ""}"><div class="lb"><span>${lock ? "الطبقة (مربوطة بالسرعة)" : label}</span><b>${f(x)}</b></div>
+        <div class="rng"><span class="tk"></span><span class="fl" style="left:${Math.min(p, zp)}%;width:${Math.abs(p - zp)}%"></span><span class="z" style="left:${zp}%"></span><span class="mk" style="left:${p}%"></span>
+        <input type="range" min="${a}" max="${b}" step="${st}" value="${x}" data-k="${k}" aria-label="${label}"${lock ? " disabled" : ""}></div></div>`;
+    }).join("");
+  }
+  let fxT = 0;
+  $("#sRows").addEventListener("input", (e) => {
+    const k = e.target.dataset.k; if (!k) return;
+    let x = +e.target.value;
+    if (k === "speed" && Math.abs(x - 1) < 0.03) x = 1;
+    if (k !== "speed" && Math.abs(x) < (k === "pitch" ? 0.25 : 1.5)) x = 0;
+    stu.v[k] = x; stu.ab = false; stu.preset = "";
+    const row = e.target.closest(".slr"), def = ROWS.find((r) => r[0] === k);
+    const pc = (y) => ((y - def[2]) / (def[3] - def[2])) * 100, p = pc(x), zp = pc(def[5]);
+    $(".mk", row).style.left = p + "%"; $(".fl", row).style.left = Math.min(p, zp) + "%"; $(".fl", row).style.width = Math.abs(p - zp) + "%";
+    $(".lb b", row).textContent = def[6](x); row.classList.toggle("on", Math.abs(x - def[5]) > 0.001);
+    if (k === "speed" && stu.v.linked) renderStudioSoon();
+    clearTimeout(fxT); fxT = setTimeout(() => { saveSongFx(); pushFx(); }, 120);
+  });
+  let rsT = 0; const renderStudioSoon = () => { clearTimeout(rsT); rsT = setTimeout(renderStudio, 250); };
+  $("#sRows").addEventListener("change", () => { $$("#sPresets button").forEach((b) => b.classList.remove("on")); });
+  function saveSongFx() {
+    if (!S.cur || S.cur.kind !== "audio") return;
+    if (isPlain(stu.v)) delete D.fx[S.cur.id]; else D.fx[S.cur.id] = { ...stu.v, preset: stu.preset };
+    saveData();
+  }
+  $("#sPresets").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-p]"); if (!b) return;
+    const p = [...BUILT, ...D.presets].find((x) => x.id === b.dataset.p); if (!p) return;
+    stu = { v: { ...PLAIN, ...p.v }, ab: false, preset: p.id };
+    saveSongFx(); pushFx(); renderStudio(); buzz();
+  });
+  $("#sAB").addEventListener("click", () => { stu.ab = !stu.ab; pushFx(); renderStudio(); });
+  $("#sLink").addEventListener("click", () => { stu.v.linked = !stu.v.linked; if (!stu.v.linked) stu.v.pitch = 0; saveSongFx(); pushFx(); renderStudio(); });
+  $("#sSave").addEventListener("click", () => {
+    if (isPlain(stu.v)) { toast("عدّل شي أول، بعدين احفظه"); return; }
+    openSheet(`<h3>احفظ الإعداد</h3><p>يطلع لك بين الإعدادات وتقدر تطبقه على أي أغنية بضغطة.</p><input class="field" id="psName" maxlength="24" placeholder="مثل سهرة رايان"><button class="solid pr" id="psOk">احفظ</button>`);
+    setTimeout(() => { const f = $("#psName"); f && f.focus(); }, 300);
+    $("#psOk").onclick = () => { const n = $("#psName").value.trim(); if (!n) return; const p = { id: "u" + Date.now().toString(36), name: n, v: { ...stu.v } }; D.presets.push(p); stu.preset = p.id; saveSongFx(); saveData(); closeSheet(); renderStudio(); toast(`انحفظ «${n}»`); };
+  });
+  $("#sExport").addEventListener("click", () => {
+    if (!S.cur || isPlain(stu.v)) { toast("عدّل شي أول، بعدين صدّر"); return; }
+    if (!has("exportFx")) { toast("التصدير يشتغل في نسخة الجوال والكمبيوتر"); return; }
+    N.exportFx(S.cur.id, JSON.stringify({ ...toNative(stu.v), reverbPct: stu.v.reverb, eightDPct: stu.v.eightD, lofiPct: stu.v.lofi, name: fxName(stu.v) }));
+    toast("أجهّز النسخة المعدّلة… تنضاف لمكتبتك لما تخلص", 4000);
+  });
+  $("#tStu").addEventListener("click", () => { if (!S.cur) return; if (S.cur.kind === "video") { toast("الاستوديو للأغاني بس"); return; } renderStudio(); $("#studio").classList.add("on"); });
+  $("#sClose").addEventListener("click", () => $("#studio").classList.remove("on"));
+
+  // ---------- lyrics ----------
+  // each line reads in its own language's direction: Arabic right to left, English left to right
+  const lineDir = (t) => { const m = String(t || "").match(/[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]|[A-Za-z\u00C0-\u024F\u0400-\u04FF]/); return m && /[A-Za-z\u00C0-\u024F\u0400-\u04FF]/.test(m[0]) ? "ltr" : "rtl"; };
+  let lyrOn = false, LY = null, lyrIdx = -2;
+  $("#tLyr").addEventListener("click", () => { if (!S.cur) return; lyrOn = true; $("#lyr").classList.add("on"); loadLyrics(); });
+  $("#lClose").addEventListener("click", () => { lyrOn = false; $("#lyr").classList.remove("on"); });
+  function loadLyrics() {
+    const it = S.cur; if (!it) return;
+    $("#lArt").setAttribute("style", artStyle(it)); $("#lArt").innerHTML = artInner(it);
+    $("#lT").textContent = it.title; $("#lA").textContent = it.artist || "";
+    LY = { id: it.id, loading: true }; lyrIdx = -2;
+    $("#llist").style.transform = ""; $("#lbody").classList.add("free");
+    $("#llist").innerHTML = `<div class="plain" style="opacity:.6">أدوّر على الكلمات…</div>`; $("#lSrc").textContent = "";
+    if (has("lyrics")) N.lyrics(it.id); else showLyrics({ id: it.id });
+  }
+  const SRC = { file: "من ملف بجانب الأغنية", tags: "من داخل الملف", lrclib: "من LRCLIB", pasted: "انت لصقتها" };
+  function parseLrc(t) {
+    const out = [];
+    for (const line of t.split("\n")) {
+      const stamps = [...line.matchAll(/\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g)];
+      if (!stamps.length) continue;
+      const text = line.replace(/\[[^\]]*\]/g, "").trim();
+      for (const m of stamps) out.push({ t: +m[1] * 60 + +m[2] + (m[3] ? +("0." + m[3]) : 0), text });
+    }
+    out.sort((a, b) => a.t - b.t);
+    const res = [];
+    out.forEach((l, i) => {
+      const next = out[i + 1] ? out[i + 1].t : l.t + 6;
+      if (!l.text) { if (next - l.t > 5) res.push({ t: l.t, end: next, dots: true }); return; }
+      res.push({ t: l.t, end: next, text: l.text });
+    });
+    if (res.length && res[0].t > 6) res.unshift({ t: 0, end: res[0].t, dots: true });
+    return res;
+  }
+  function showLyrics(d) {
+    if (!S.cur || d.id !== S.cur.id) return;
+    const box = $("#llist");
+    $("#lSrc").textContent = SRC[d.source] || "";
+    document.documentElement.style.setProperty("--lsz", D.prefs.lSize + "px");
+    if (d.synced) {
+      LY = { id: d.id, lines: parseLrc(d.synced) }; lyrIdx = -2;
+      $("#lbody").classList.remove("free");
+      box.innerHTML = LY.lines.map((l, i) => l.dots ? `<div class="ln dots" data-li="${i}"><i></i><i></i><i></i></div>`
+        : `<button class="ln" data-li="${i}" dir="${lineDir(l.text)}">${l.text.split(/\s+/).map((w) => `<span class="w">${esc(w)}</span>`).join(" ")}</button>`).join("");
+      tickLyrics(true);
+    } else if (d.plain) {
+      LY = { id: d.id, plain: true };
+      $("#lbody").classList.add("free"); box.style.transform = "";
+      box.innerHTML = `<div class="plain">${String(d.plain).split(/\r?\n/).map((t) => `<span class="pl" dir="${lineDir(t)}">${esc(t)}</span>`).join("")}</div>`;
+    } else {
+      LY = { id: d.id, none: true };
+      $("#lbody").classList.add("free"); box.style.transform = "";
+      box.innerHTML = `<div class="empty" style="color:#F4EFE6B3"><b>ما لقيت كلمات لهذي الأغنية</b>تقدر تلصقها بنفسك، وإذا فيها توقيت [00:12.00] تمشي مع الصوت.<br><button class="solid pr" id="lPaste" style="margin-top:16px">الصق الكلمات</button></div>`;
+      $("#lPaste").onclick = pasteLyrics;
+    }
+  }
+  function pasteLyrics() {
+    openSheet(`<h3>الصق الكلمات</h3><textarea class="field" id="lyTx" placeholder="الصق كلمات الأغنية هنا"></textarea><button class="solid pr" id="lyOk">احفظ</button>`);
+    $("#lyOk").onclick = () => { const t = $("#lyTx").value; closeSheet(); if (has("saveLyrics")) N.saveLyrics(S.cur.id, t); };
+  }
+  $("#llist").addEventListener("click", (e) => { const b = e.target.closest("[data-li]"); if (!b || !LY || !LY.lines) return; seekTo(Math.max(0, LY.lines[+b.dataset.li].t - D.prefs.lOff)); });
+  $("#lMinus").addEventListener("click", () => { D.prefs.lOff = +(D.prefs.lOff - 0.5).toFixed(1); saveData(); toast(`توقيت الكلمات ${D.prefs.lOff > 0 ? "+" : ""}${D.prefs.lOff} ث`, 1500); tickLyrics(true); });
+  $("#lPlus").addEventListener("click", () => { D.prefs.lOff = +(D.prefs.lOff + 0.5).toFixed(1); saveData(); toast(`توقيت الكلمات ${D.prefs.lOff > 0 ? "+" : ""}${D.prefs.lOff} ث`, 1500); tickLyrics(true); });
+  $("#lSize").addEventListener("click", () => { const z = [24, 28, 34]; D.prefs.lSize = z[(z.indexOf(D.prefs.lSize) + 1) % z.length] || 28; saveData(); document.documentElement.style.setProperty("--lsz", D.prefs.lSize + "px"); tickLyrics(true); });
+  function tickLyrics(force) {
+    const d = dur(); $("#lpb").style.width = (d ? Math.min(1, pos() / d) * 100 : 0) + "%";
+    if (!LY || !LY.lines) return;
+    const t = pos() + D.prefs.lOff;
+    let i = -1; for (let k = 0; k < LY.lines.length; k++) { if (LY.lines[k].t <= t) i = k; else break; }
+    const els = $("#llist").children;
+    if (i !== lyrIdx || force) {
+      lyrIdx = i;
+      for (let k = 0; k < els.length; k++) { els[k].classList.toggle("on", k === i); els[k].classList.toggle("near", Math.abs(k - i) === 1); }
+      const el = els[Math.max(0, i)];
+      if (el) { const box = $("#lbody"); $("#llist").style.transform = `translateY(${-(el.offsetTop - box.clientHeight * 0.32)}px)`; }
+    }
+    const cur = els[i], L = LY.lines[i];
+    if (cur && L && !L.dots) {
+      const ws = cur.querySelectorAll(".w"), p = Math.min(1, (t - L.t) / Math.max(0.5, (L.end - L.t) * 0.9));
+      const upto = p * ws.length;
+      ws.forEach((w, k) => w.style.setProperty("--p", Math.max(0, Math.min(1, upto - k)) * 100 + "%"));
+    } else if (cur && L && L.dots) {
+      const p = (t - L.t) / Math.max(1, L.end - L.t);
+      cur.querySelectorAll("i").forEach((dt, k) => { dt.style.opacity = p > k / 3 ? 1 : 0.3; });
+    }
+    for (let k = 0; k < els.length; k++) if (k < i) els[k].querySelectorAll(".w").forEach((w) => w.style.setProperty("--p", "100%"));
+  }
+
+  // ---------- downloads ----------
+  // search by name or paste a link; pick صوت or فيديو; then pick from the qualities the link really has
+  let kind = "audio", pane = null, pending = null;
+  const isUrl = (t) => /^https?:\/\/\S+$/i.test(t);
+  const MB = (b) => b > 0 ? (b >= 1073741824 ? `${AR((b / 1073741824).toFixed(1))} ج.ب` : `${AR(b >= 104857600 ? Math.round(b / 1048576) : (b / 1048576).toFixed(1))} م.ب`) : "";
+  const CODEC = { opus: "OPUS", mp4a: "AAC", vorbis: "Vorbis", mp3: "MP3", flac: "FLAC", alac: "ALAC", ac: "AC-3" };
+  const codecName = (c) => CODEC[c] || String(c || "").toUpperCase();
+  function setKind(k) {
+    kind = k;
+    $$("#kseg button").forEach((b) => { const on = b.dataset.k === k; b.classList.toggle("on", on); b.setAttribute("aria-checked", on); });
+    $("#kseg .k").style.right = k === "video" ? "calc(4px + (100% - 8px) / 2)" : "4px";
+    if (pane && pane.type === "q") renderQ();
+  }
+  $("#kseg").addEventListener("click", (e) => { const b = e.target.closest("[data-k]"); if (b) setKind(b.dataset.k); });
+  const goLabel = () => { $("#goBtn").textContent = isUrl($("#url").value.trim()) ? "اعرض الجودات" : "ابحث"; };
+  $("#url").addEventListener("input", goLabel);
+  $("#pasteBtn").addEventListener("click", () => {
+    Promise.resolve(N.paste()).then((r) => { const m = String(r || "").match(/https?:\/\/\S+/); if (m) { $("#url").value = m[0]; goLabel(); openFormats(m[0]); } else toast("ما فيه رابط منسوخ"); });
+  });
+  $("#grabf").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = $("#url").value.trim();
+    if (!v) { toast("اكتب اسم أغنية أو الصق رابط"); return; }
+    $("#url").blur();
+    if (isUrl(v)) openFormats(v);
+    else if (N.ios) openFormats("ytsearch1:" + v, { title: v, artist: "أول نتيجة في يوتيوب" });
+    else if (has("search")) { pane = { type: "s", q: v, loading: true, shown: 6 }; renderPane(); N.search(v); }
+    else toast("الصق رابط يبدأ بـ http أو https");
+  });
+  function openFormats(url, item) {
+    if (!has("formats")) { begin(url, { mode: kind === "video" ? "video" : "best", fmt: "", height: 0 }); return; }
+    pane = { type: "q", url, item: item || null, back: pane && pane.type === "s" ? pane : null, loading: true, pick: 0 };
+    renderPane(); N.formats(url);
+    setTimeout(() => $("#dlPane").scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+  }
+  const wait = (t) => `<div class="wait"><i></i>${t}</div>`;
+  const closeBtn = `<button class="x pr" data-pclose aria-label="سكّر">${icon("x")}</button>`;
+  function renderPane() {
+    const el = $("#dlPane");
+    if (!pane) { el.className = ""; el.innerHTML = ""; return; }
+    el.className = "dpane";
+    if (pane.type === "s") {
+      const its = pane.items || [];
+      if (!pane.loading && !pane.error && its.length) el.className = "dpane rsl";
+      el.innerHTML = `<div class="ph"><b>${pane.loading ? "" : pane.error ? "" : `نتايج «${esc(pane.q)}»`}</b>${closeBtn}</div>` + (pane.loading ? wait("أبحث في يوتيوب…") : pane.error ? `<div class="bad">${esc(pane.error)}</div>`
+        : !its.length ? `<div class="bad">ما لقيت شي بهالاسم. جرّب كلمات ثانية</div>`
+        : its.slice(0, pane.shown).map((r, i) => `<button class="rs pr" data-ri="${i}"><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}">${r.duration ? `<i>${AR(fmt(r.duration))}</i>` : ""}</span><span class="tx"><b>${esc(r.title)}</b><span>${esc(r.artist || "")}</span></span><span class="chev">‹</span></button>`).join("")
+          + (its.length > pane.shown ? `<button class="more pr" data-pmore>نتايج أكثر</button>` : ""));
+      return;
+    }
+    renderQ();
+  }
+  function qOptions() {
+    const f = pane.f || {};
+    if (f.playlist) return [{ mode: kind === "video" ? "video" : "best", fmt: "", height: 0, t: "أعلى جودة", s: `كل المقاطع (${AR(f.count || 0)}) بأعلى جودة متوفرة لكل واحد` }];
+    if (kind === "video") {
+      const v = f.video || [];
+      if (!v.length) return [{ mode: "video", fmt: "", height: 0, t: "أعلى جودة", s: "أعلى دقة متوفرة" }];
+      return v.map((x, i) => ({ mode: "video", fmt: "", height: x.height, t: i ? `<bdi dir="ltr">${x.height}p</bdi>` : "أعلى جودة", s: i ? (x.height >= 720 ? "ملف أصغر" : "للجوال وتوفير المساحة") : `<bdi dir="ltr">${x.height}p${x.fps > 30 ? ` ${x.fps}fps` : ""}</bdi> · كما هو من المصدر`, z: x.size }));
+    }
+    const a = f.audio || [];
+    const o = [{ mode: "best", fmt: "", height: 0, t: "أعلى جودة", s: a.length ? `الصوت الأصلي بدون تحويل · <bdi dir="ltr">${codecName(a[0].codec)} ${a[0].kbps} kbps</bdi>` : "الصوت الأصلي بدون تحويل", z: a.length ? a[0].size : 0 }];
+    a.slice(1).forEach((x) => o.push({ mode: "best", fmt: x.id, height: 0, t: `<bdi dir="ltr">${codecName(x.codec)} ${x.kbps} kbps</bdi>`, s: "أصلي بدون تحويل، ملف أصغر", z: x.size }));
+    o.push({ mode: "mp3", fmt: "", height: 0, t: `<bdi dir="ltr">MP3 320 kbps</bdi>`, s: "يشتغل على أي جهاز، محوّل من الأصلي", z: f.duration ? f.duration * 40000 : 0 });
+    return o;
+  }
+  function renderQ() {
+    const el = $("#dlPane"), it = pane.f && !pane.f.error ? pane.f : pane.item || {};
+    const sub = [it.artist, it.duration ? AR(fmt(it.duration)) : ""].filter(Boolean).join(" · ");
+    const head = `<div class="qh"><span class="th" style="${it.thumb ? `background-image:url('${esc(it.thumb)}')` : ""}"></span><span class="tx"><b>${esc(it.title || pane.url)}</b><span>${esc(sub)}</span></span>${closeBtn}</div>`;
+    if (pane.loading) { el.innerHTML = head + wait("أشوف الجودات المتوفرة…"); return; }
+    if (pane.f && pane.f.error) { el.innerHTML = head + `<div class="bad">${esc(pane.f.error)}</div>` + (pane.back ? `<button class="more pr" data-pback>ارجع للنتايج</button>` : ""); return; }
+    const o = qOptions(); if (pane.pick >= o.length) pane.pick = 0;
+    el.innerHTML = head + `<div class="qlist" role="radiogroup" aria-label="الجودة">${o.map((x, i) => `<button class="qo pr${i === pane.pick ? " on" : ""}" data-qi="${i}" role="radio" aria-checked="${i === pane.pick}"><span class="rd"></span><span class="tx"><b>${x.t}</b><span>${x.s}</span></span><span class="sz">${MB(x.z)}</span></button>`).join("")}</div>
+      <button class="go qgo pr" data-qgo>${N.ios ? "انسخ أمر التحميل" : `تحميل ${kind === "video" ? "الفيديو" : "الصوت"}`}</button>` + (pane.back ? `<button class="more pr" data-pback>ارجع للنتايج</button>` : "");
+  }
+  $("#dlPane").addEventListener("click", (e) => {
+    const t = e.target;
+    if (t.closest("[data-pclose]")) { pane = null; renderPane(); return; }
+    if (t.closest("[data-pmore]")) { pane.shown += 6; renderPane(); return; }
+    if (t.closest("[data-pback]")) { pane = pane.back; renderPane(); return; }
+    const r = t.closest("[data-ri]"); if (r) { const it = pane.items[+r.dataset.ri]; openFormats(it.url, it); return; }
+    const q = t.closest("[data-qi]"); if (q) { pane.pick = +q.dataset.qi; renderQ(); return; }
+    if (t.closest("[data-qgo]")) { const o = qOptions()[pane.pick]; begin(pane.url, o, (pane.f && pane.f.title) || (pane.item && pane.item.title)); }
+  });
+  function onSearch(d) { if (!pane || pane.type !== "s" || d.q !== pane.q) return; pane.loading = false; pane.error = d.error || null; pane.items = d.items || []; renderPane(); }
+  function onFormats(d) { if (!pane || pane.type !== "q" || d.url !== pane.url) return; pane.loading = false; pane.f = d; renderQ(); }
+  function begin(url, o, title) {
+    if (S.settings.askEach && has("pickSaveFolder") && (has("downloadWith") || has("downloadTo"))) { pending = { url, o, title }; N.pickSaveFolder("once"); return; }
+    startDownload({ url, o, title });
+  }
+  function startDownload(p, dir) {
+    const o = p.o;
+    const said = has("downloadWith") ? N.downloadWith(p.url, o.mode, o.fmt || "", o.height || 0, dir || "")
+      : dir && has("downloadTo") ? N.downloadTo(p.url, o.mode, dir) : N.download(p.url, o.mode);
+    $("#url").value = ""; goLabel(); pane = null; renderPane();
+    toast(said || (p.title ? `بدأ تحميل «${p.title}»` : "بدأ التحميل"), said ? 6000 : 2600);
+    loadJobs();
+  }
+  const STATE_TXT = { queued: "في الانتظار", preparing: "أجهّز المحرك… أول مرة تاخذ دقيقة", updating: "أحدّث محرك التحميل…", reading: "أقرأ الرابط…", downloading: "أحمّل", converting: "أحوّل الصيغة…", organizing: "أرتّب في المكتبة…", done: "تم", error: "ما اكتمل" };
+  const speed = (b) => b > 1048576 ? `${(b / 1048576).toFixed(1)} م.ب/ث` : b > 1024 ? `${Math.round(b / 1024)} ك.ب/ث` : "";
+  let jobT = 0, firstJobs = true;
+  function loadJobs() {
+    clearTimeout(jobT);
+    S.jobs = J(N.jobs(), []);
+    let fresh = false;
+    for (const j of S.jobs) {
+      if (j.finished && !S.seenDone.has(j.id)) {
+        S.seenDone.add(j.id);
+        if (!firstJobs) { fresh = true; if (j.state === "done") toast(`«${j.title || "التحميل"}»: ${summaryText(j.result || {})}`, 4500); else if (j.error !== "أوقفت التحميل") toast(`ما اكتمل تحميل «${j.title || j.url}»`, 4500); }
+      }
+    }
+    firstJobs = false;
+    if (fresh) loadLibrary();
+    renderJobs();
+    if (S.jobs.some((j) => !j.finished)) jobT = setTimeout(loadJobs, 1500);
+  }
+  function renderJobs() {
+    const active = S.jobs.filter((j) => !j.finished).length;
+    const b = $("#jobBadge"); b.hidden = !active; b.textContent = AR(active);
+    $("#noJobs").hidden = !!S.jobs.length;
+    $("#clearJobs").hidden = !S.jobs.some((j) => j.finished);
+    $("#jobs").innerHTML = S.jobs.map((j) => {
+      let st = STATE_TXT[j.state] || j.state, cls = "";
+      if (j.state === "downloading") st += ` ${AR(Math.round(j.progress))}٪ ${speed(j.speed)}`;
+      if (j.count > 1 && !j.finished) st += ` · ${AR(j.index || 1)} من ${AR(j.count)}`;
+      if (j.state === "done") { st = summaryText(j.result || {}); cls = " ok"; }
+      if (j.state === "error") { st = "ما اكتمل: " + (j.error || ""); cls = " err"; }
+      const cp = j.state === "error" && j.log && has("copyText") ? `<button class="cp pr" data-copy="${j.id}">انسخ التفاصيل</button>` : "";
+      const x = j.finished ? "" : `<button class="x pr" data-cancel="${j.id}" aria-label="إيقاف">${icon("x")}</button>`;
+      return `<div class="job"><div class="r1"><b>${esc(j.current || j.title || j.url)}</b>${x}</div><span class="st${cls}">${esc(st)}</span>${j.finished ? "" : `<div class="pbar"><i style="transform:scaleX(${(j.progress || 0) / 100})"></i></div>`}${cp}</div>`;
+    }).join("");
+  }
+  $("#jobs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-cancel]"); if (b) { N.cancel(+b.dataset.cancel); loadJobs(); return; }
+    const c = e.target.closest("[data-copy]");
+    if (c) { const j = S.jobs.find((x) => String(x.id) === c.dataset.copy); if (j) { N.copyText(`نغم لايت ${S.version || ""}\n${j.url}\n${j.error || ""}\n\n${j.log || ""}`); toast("نسخت التفاصيل، أرسلها لي وأشوفها"); } }
+  });
+  $("#clearJobs").addEventListener("click", () => { N.clearJobs(); loadJobs(); });
+
+  // ---------- settings ----------
+  const sw = (key, on, t, d) => `<button class="it" data-sw="${key}" role="switch" aria-checked="${!!on}"><span class="tx"><b>${t}</b><span>${d}</span></span><span class="sw${on ? " on" : ""}"></span></button>`;
+  function renderSettings() {
+    const s = S.settings, f = S.folders || {};
+    const shown = (p, kind) => p || (kind === "song" ? f.songNow : f.videoNow) || "داخل التطبيق";
+    const can = f.canWrite !== false;
+    let h = "";
+    if (has("pickSaveFolder")) {
+      h += `<div class="grp"><h3>مكان الحفظ</h3><div class="card">
+        <div class="it"><span class="fi">${icon("music")}</span><span class="tx"><b>الأغاني</b><span class="path">${esc(shown(s.songDir, "song"))}</span></span><button class="pill pr" data-pick="song">${s.songDir ? "تغيير" : "اختر"}</button></div>
+        <div class="it"><span class="fi">${icon("video")}</span><span class="tx"><b>الفيديوهات</b><span class="path">${esc(shown(s.videoDir, "video"))}</span></span><button class="pill pr" data-pick="video">${s.videoDir ? "تغيير" : "اختر"}</button></div>
+        ${!can && (s.songDir || s.videoDir) ? `<div class="it"><span class="tx"><b>اسمح لنَغَم يحفظ في مجلداتك</b><span>بدون الإذن أحفظ داخل التطبيق</span></span><button class="pill pr" id="askPerm">اسمح</button></div>` : ""}
+      </div>
+      <h3>الترتيب</h3><div class="card">
+        ${sw("artistFolders", s.artistFolders !== false, "مجلد لكل فنان", "الأغاني تنحفظ داخل مجلد باسم الفنان")}
+        ${sw("askEach", !!s.askEach, "اسألني كل مرة", "يطلع لك اختيار المكان قبل كل تنزيل")}
+        ${sw("cleanNames", s.cleanNames !== false, "اسم الملف نظيف", "يشيل كلمات مثل Official Audio و Lyrics")}
+        <button class="it" id="moveAll"><span class="tx"><b>انقل ملفاتي الحالية للمكان الجديد</b><span>يرتبها بنفس الطريقة اللي اخترتها</span></span></button>
+      </div>
+      <div class="warn">${icon("info")}<span>${s.songDir || s.videoDir ? "التنزيلات الجديدة تروح للمجلدات اللي اخترتها وتطلع في تطبيقات الجوال الثانية." : "إذا ما اخترت مجلد، أحفظ داخل التطبيق. اختر مجلد عشان تشوف ملفاتك في مدير الملفات."}</span></div></div>`;
+    }
+    h += `<div class="grp"><h3>التنزيل</h3><div class="card">
+        ${sw("dedupe", s.dedupe !== false, "تجاهل المكرر", "إذا الأغنية موجودة أخلي الأعلى جودة بس")}
+      </div>
+      <h3>أضف من الجهاز</h3><div class="card">
+        <button class="it" id="addFiles"><span class="fi">${icon("plus")}</span><span class="tx"><b>اختر أغاني أو فيديوهات</b><span>أرتبها والمكرر أتجاهله</span></span></button>
+        ${N.ios ? "" : `<button class="it" id="addFolder"><span class="fi">${icon("folder")}</span><span class="tx"><b>أضف مجلد كامل</b><span>كل الأغاني والفيديوهات اللي فيه</span></span></button>`}
+      </div>
+      <h3>${N.ios ? "التحديثات" : "محرك التحميل"}</h3><div class="card">
+        <button class="it" id="updEngine"><span class="tx"><b>${N.ios ? "دوّر على تحديث لنَغَم" : "تحديث المحرك"}</b><span id="engTxt">${esc(engineText())}</span></span></button>
+      </div></div>
+      <div class="credit">RAYAN</div><div class="ver">نَغَم لايت ${esc(S.version || "2.2")}</div>`;
+    $("#setBody").innerHTML = h;
+  }
+  $("#setBody").addEventListener("click", (e) => {
+    const s = e.target.closest("[data-sw]");
+    if (s) {
+      const k = s.dataset.sw, def = k === "askEach" ? false : true, on = !(S.settings[k] == null ? def : S.settings[k]);
+      S.settings[k] = on; N.setSetting(k, String(on));
+      s.setAttribute("aria-checked", String(on)); $(".sw", s).classList.toggle("on", on);
+      return;
+    }
+    const p = e.target.closest("[data-pick]"); if (p) { N.pickSaveFolder(p.dataset.pick); return; }
+    if (e.target.closest("#askPerm")) { N.askStorage(); return; }
+    if (e.target.closest("#moveAll")) {
+      openSheet(`<h3>أنقل ملفاتك؟</h3><p>أنقل كل الأغاني والفيديوهات اللي في مكتبتك للمجلدات اللي اخترتها، وأرتبها. ممكن ياخذ شوي إذا مكتبتك كبيرة.</p><button class="solid pr" id="mvOk">انقلها</button><button class="soft pr" data-x>بعدين</button>`);
+      $("#mvOk").onclick = () => { closeSheet(); N.moveAll(); toast("أنقل الملفات…", 60000); };
+      return;
+    }
+    if (e.target.closest("#addFiles")) { N.pickFiles(); return; }
+    if (e.target.closest("#addFolder")) { N.pickFolder(); return; }
+    if (e.target.closest("#updEngine")) { const t = $("#engTxt"); if (t) t.textContent = N.ios ? "أدوّر على تحديث…" : "أحدّث محرك التحميل…"; N.updateEngine(); }
+  });
+  function engineText() {
+    const e = S.engine;
+    if (e.label) return e.label;
+    if (!e.ready) return e.error ? "محرك التحميل ما اشتغل على هذا الجهاز" : "أجهّز محرك التحميل…";
+    return e.version ? `جاهز · إصداره ${e.version}` : "جاهز";
+  }
+
+  // ---------- messages from the app ----------
+  let importing = false;
+  window.nagham = {
+    back() {
+      if (sheetOn) { closeSheet(); return true; }
+      if ($("#studio").classList.contains("on")) { $("#studio").classList.remove("on"); return true; }
+      if (lyrOn) { lyrOn = false; $("#lyr").classList.remove("on"); return true; }
+      if (playerOn) { closePlayer(); return true; }
+      if (S.overlays.length) { closeOv(); return true; }
+      if (S.tab !== "lib") { showTab("lib"); return true; }
+      if (S.chip !== 0) { S.chip = 0; renderChips(); renderLib(); return true; }
+      return false;
+    },
+    event(name, data) {
+      data = data || {};
+      if (name === "library") loadLibrary();
+      else if (name === "player") { if (!drag) readPlayer(); }
+      else if (name === "jobs") { if (!jobT || !S.jobs.some((j) => !j.finished)) loadJobs(); }
+      else if (name === "tab") showTab(data === "jobs" ? "dl" : "lib");
+      else if (name === "shared") { toast("بدأ تحميل الرابط اللي شاركته"); showTab("dl"); }
+      else if (name === "resume") { if (data.storage) { S.folders = data.storage; if (S.tab === "set") renderSettings(); } readPlayer(); loadJobs(); }
+      else if (name === "lyrics") showLyrics(data);
+      else if (name === "search") onSearch(data);
+      else if (name === "formats") onFormats(data);
+      else if (name === "folder") {
+        if (data.storage) S.folders = data.storage;
+        if (data.cancelled) { pending = null; return; }
+        if (data.kind === "once") { if (pending) { startDownload(pending, data.path); pending = null; } return; }
+        S.settings[data.kind === "song" ? "songDir" : "videoDir"] = data.path;
+        renderSettings();
+        if (S.folders.canWrite === false) {
+          openSheet(`<h3>باقي خطوة وحدة</h3><p>عشان أحفظ في «${esc(data.path)}» لازم تسمح لنَغَم يوصل للملفات. بيفتح لك الجوال صفحة الإذن، فعّل الخيار وارجع.</p><button class="solid pr" id="permOk">افتح صفحة الإذن</button><button class="soft pr" data-x>بعدين</button>`);
+          $("#permOk").onclick = () => { closeSheet(); N.askStorage(); };
+        } else toast("تمام، التنزيلات الجديدة بتروح هناك");
+      }
+      else if (name === "moved") toast(data.count ? `نقلت ${AR(data.count)} ملف للمكان الجديد` : "ملفاتك أصلًا في مكانها", 4000);
+      else if (name === "exported") { toast(data.ok ? "انضافت النسخة المعدّلة لمكتبتك" : "ما قدرت أصدّر النسخة المعدّلة", 4000); if (data.ok) loadLibrary(); }
+      else if (name === "engine") {
+        S.engine = { ...S.engine, ...data };
+        let t = engineText();
+        if (data.updated === true) t = `تحدّث · إصداره ${data.version}`;
+        else if (data.updated === false) t = "ما قدرت أحدّث الحين. تأكد من الإنترنت وجرّب بعدين";
+        const el = $("#engTxt"); if (el) el.textContent = t;
+      } else if (name === "import") {
+        if (data.started) { importing = true; toast("أضيف الملفات…", 60000); }
+        else if (data.progress) toast(`أضيف ${AR(data.progress)} من ${AR(data.total)}…`, 60000);
+        else if (data.done) { importing = false; toast(summaryText(data.summary || {}), 5000); loadLibrary(); }
+        else if (data.cancelled && importing) { importing = false; $("#toast").classList.remove("on"); }
+      }
+    },
+  };
+
+
+  // ---------- wide screens (iPad): right sidebar that folds to icons, songs in columns, player bar at the bottom ----------
+  function deskRow(it) {
+    const q = it.kind === "video" ? it.quality || "فيديو" : it.quality || "";
+    return `<div class="row trow${S.cur && S.cur.id === it.id ? " cur" : ""}" data-id="${it.id}" role="button" tabindex="0">
+      <div class="c-t"><div class="art" style="${artStyle(it)}">${artInner(it)}<span class="eqw" aria-hidden="true"><i></i><i></i><i></i></span></div><div class="ti t" dir="auto">${esc(it.title)}</div></div>
+      <div class="c-a t" dir="auto">${esc(it.artist || "غير معروف")}</div>
+      <div class="c-al t" dir="auto">${esc(it.album || "")}</div>
+      <div class="c-q"><b${it.lossless ? ' class="ll"' : ""}>${esc(q)}</b></div>
+      <div class="c-d">${fmt(it.duration)}</div>
+      <button class="fav pr${isFav(it.id) ? " on" : ""}" data-fav="${it.id}" aria-label="${isFav(it.id) ? "شيل من المفضلة" : "أضف للمفضلة"}"><span>${icon("heart")}</span></button>
+    </div>`;
+  }
+  const deskHead = () => `<div class="thead"><span>العنوان</span><span>الفنان</span><span>الألبوم</span><span>الجودة</span><span>المدة</span><span></span></div>`;
+  const SIDE_LIB = [["الكل", "music", 0], ["الأغاني", "lyrics", 1], ["الفيديو", "video", 2], ["المفضلة", "heart", 3], ["القوائم", "queue", 4]];
+  function deskSide() {
+    const sd = $("#side"); if (!sd) return;
+    const at = (tab, chip) => !S.overlays.length && S.tab === tab && (chip == null || S.chip === chip);
+    const item = (cls, attrs, ic, label, on) => `<button class="si pr${on ? " on" : ""} ${cls}" ${attrs} title="${esc(label)}">${ic}<span class="t">${esc(label)}</span></button>`;
+    sd.innerHTML = `
+      <div class="sbrand"><span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M3 12c2.2 0 2.2-5 4.4-5s2.2 10 4.4 10 2.2-10 4.4-10 2.2 5 4.8 5"/></svg></span><b class="t">نَغَم <span>لايت</span></b>
+        <button class="fold pr" id="sFold" aria-label="${D.prefs.sideC ? "افتح الشريط" : "صغّر الشريط"}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg></button></div>
+      <div class="sgrp"><small>المكتبة</small>${SIDE_LIB.map(([t, ic, c]) => item("", `data-schip="${c}"`, icon(ic), t, at("lib", c))).join("")}</div>
+      <div class="sgrp">${item("", 'data-stab="dl"', icon("dl") + `<b class="bdg"${S.jobs.some((j) => !j.finished) ? "" : " hidden"}>${AR(S.jobs.filter((j) => !j.finished).length)}</b>`, "التنزيل", at("dl"))}${item("", 'data-stab="set"', icon("set"), "الإعدادات", at("set"))}</div>
+      <div class="sgrp lists"><small>قوائمي</small>${D.lists.map((l) => item("", `data-list="${esc(l.id)}"`, `<span class="mini-m">${mosaic(l.items, "xs")}</span>`, l.name, S.overlays.includes("o-list") && S.list === l.id)).join("")}
+        ${item("add", 'id="sNew"', icon("plus"), "قائمة جديدة", false)}</div>`;
+  }
+  function deskBar() {
+    const b = document.createElement("footer"); b.id = "dbar"; b.className = "dbar";
+    b.innerHTML = `
+      <div class="b-now"><button class="art pr" id="bArt" aria-label="افتح المشغل"></button><div class="tx"><div class="ti t" id="bT">ما فيه شي يشتغل</div><div class="su t" id="bA"></div></div>
+        <button class="fav pr" id="bFav" aria-label="أضف للمفضلة"><span>${icon("heart")}</span></button></div>
+      <div class="b-mid">
+        <div class="b-ctl" dir="ltr"><button class="sm pr" id="bShuf" aria-label="خلط ذكي">${icon("shuffle")}</button><button class="md pr" id="bPrev" aria-label="السابق">${icon("prev")}</button>
+          <button class="pp pr" id="bPlay" aria-label="تشغيل">${icon("play")}</button><button class="md pr" id="bNext" aria-label="التالي">${icon("next")}</button><button class="sm pr" id="bRep" aria-label="تكرار">${icon("repeat")}</button></div>
+        <div class="b-seek" dir="ltr"><span id="bCur">0:00</span><div class="b-trk" id="bTrk"><i id="bFill"></i></div><span id="bLeft">0:00</span></div>
+      </div>
+      <div class="b-side"><button class="ib pr" id="bLyr" aria-label="الكلمات">${icon("lyrics")}</button><button class="ib pr" id="bQue" aria-label="الطابور">${icon("queue")}</button>
+        <button class="ib pr" id="bMute" aria-label="الصوت"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path id="bVolW" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg></button>
+        <input type="range" id="bVol" min="0" max="100" value="${D.prefs.vol ?? 100}" aria-label="مستوى الصوت" dir="ltr"></div>`;
+    document.body.appendChild(b);
+    $("#bPlay").onclick = toggle; $("#bPrev").onclick = () => step(-1); $("#bNext").onclick = () => step(1);
+    $("#bShuf").onclick = () => $("#pShuf").click(); $("#bRep").onclick = () => $("#pRep").click();
+    $("#bArt").onclick = openPlayer; b.querySelector(".b-now .tx").onclick = openPlayer;
+    $("#bFav").onclick = () => $("#pFav").click();
+    $("#bLyr").onclick = () => $("#tLyr").click(); $("#bQue").onclick = () => $("#tQue").click();
+    $("#bTrk").onclick = (e) => { const r = $("#bTrk").getBoundingClientRect(); if (dur()) seekTo(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * dur()); };
+    const vol = (v) => { D.prefs.vol = v; saveData(); if (has("setVolume")) N.setVolume(v / 100); video.volume = v / 100; $("#bVol").style.setProperty("--v", v + "%"); $("#bVolW").style.opacity = v ? 1 : 0.15; };
+    $("#bVol").oninput = (e) => vol(+e.target.value);
+    $("#bMute").onclick = () => { const v = D.prefs.vol ?? 100; if (v) { D.prefs.volWas = v; vol(0); } else vol(D.prefs.volWas || 80); $("#bVol").value = D.prefs.vol; };
+    vol(D.prefs.vol ?? 100);
+  }
+  function deskSync() {
+    if (!DESK) return;
+    const it = S.cur;
+    if (it) {
+      $("#bArt").setAttribute("style", artStyle(it)); $("#bArt").innerHTML = artInner(it);
+      $("#bT").textContent = it.title; $("#bA").textContent = it.artist || "غير معروف";
+      $("#bFav").classList.toggle("on", isFav(it.id));
+    }
+    $("#dbar").classList.toggle("idle", !it);
+    $("#bPlay use").setAttribute("href", `#i-${isPaused() ? "play" : "pause"}`);
+    $("#bShuf").classList.toggle("on", !!D.prefs.shuffle); $("#bRep").classList.toggle("on", D.prefs.repeat > 0);
+    deskTime();
+  }
+  function deskTime() {
+    if (!DESK) return;
+    const d = dur(), p = Math.min(pos(), d || 0);
+    $("#bFill").style.transform = `scaleX(${d ? p / d : 0})`;
+    $("#bCur").textContent = fmt(p); $("#bLeft").textContent = "-" + fmt(Math.max(0, d - p));
+  }
+  function deskSetup() {
+    const wide = () => innerWidth >= 900 || (N.ios && innerWidth >= 740 && navigator.maxTouchPoints > 1);
+    const want = /[?&]desk=1/.test(location.search) || ((N.ios || N.tablet) && wide());
+    if (!want) return;
+    DESK = true;
+    document.body.classList.add("desk");
+    document.body.classList.toggle("sidec", !!D.prefs.sideC);
+    const sd = document.createElement("aside"); sd.id = "side"; sd.setAttribute("aria-label", "الأقسام");
+    document.body.appendChild(sd);
+    sd.addEventListener("click", (e) => {
+      const t = e.target;
+      if (t.closest("#sFold")) { D.prefs.sideC = !D.prefs.sideC; saveData(); document.body.classList.toggle("sidec", D.prefs.sideC); deskSide(); return; }
+      if (t.closest("#sNew")) { newListSheet(); return; }
+      const c = t.closest("[data-schip]"); if (c) { showTab("lib"); S.chip = +c.dataset.schip; renderChips(); renderLib(); $("#p-lib").scrollTop = 0; deskSide(); return; }
+      const b = t.closest("[data-stab]"); if (b) { showTab(b.dataset.stab); deskSide(); }
+    });
+    deskBar();
+    // keep the bar and the sidebar in step with what the rest of the app already does
+    const _sync = sync, _ring = miniRing, _tab = showTab, _lib = renderLib, _jobs = renderJobs, _ov = closeOv, _push = pushOv;
+    sync = function () { _sync(); deskSync(); };
+    miniRing = function () { _ring(); deskTime(); };
+    showTab = function (t) { _tab(t); deskSide(); };
+    renderLib = function () { _lib(); deskSide(); };
+    renderJobs = function () { _jobs(); deskSide(); };
+    closeOv = function () { _ov(); deskSide(); };
+    pushOv = function (id) { _push(id); deskSide(); };
+    $("#openSearch").innerHTML = `${icon("search")}<span>ابحث في مكتبتك</span>`;
+    deskSide(); deskSync();
+  }
+  // ---------- start ----------
+  loadData();
+  const boot = J(N.boot(), {});
+  S.settings = boot.settings || {};
+  S.engine = boot.engine || {};
+  S.folders = boot.folders || {};
+  S.version = boot.version || "2.2";
+  setKind("audio");
+  deskSetup();
+  renderChips();
+  syncShuf(); syncRep();
+  document.documentElement.style.setProperty("--lsz", D.prefs.lSize + "px");
+  loadLibrary();
+  loadJobs();
+  readPlayer();
+  startPoll();
+  setInterval(() => { if (!document.hidden && S.mode === "audio" && (S.ps.sleepAt || S.ps.sleepEnd)) sleepLabel(); }, 15000);
+})();
