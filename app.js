@@ -374,6 +374,7 @@
       <button class="opt" data-a="play">${icon("play")}<span class="flex">شغّل</span></button>
       <button class="opt${isFav(id) ? " on" : ""}" data-a="fav"><span class="heart">${icon("heart")}</span><span class="flex">${isFav(id) ? "في المفضلة" : "أضف للمفضلة"}</span></button>
       ${it.artist ? `<button class="opt" data-a="art">${icon("user")}<span class="flex">كل أغاني ${esc(it.artist)}</span></button>` : ""}
+      ${has("share") ? `<button class="opt" data-a="share">${icon("share")}<span class="flex">${it.kind === "video" ? "شارك أو احفظ الفيديو" : "شارك أو احفظ الأغنية"}</span></button>` : ""}
       <h3 style="margin-top:12px">أضف إلى قائمة</h3>
       ${lists.map((l) => `<button class="opt${l.items.includes(id) ? " on" : ""}" data-l="${l.id}"><span class="chk">${icon("check")}</span><span class="flex t">${esc(l.name)}</span></button>`).join("")}
       <button class="opt" data-a="new">${icon("plus")}<span class="flex">قائمة جديدة</span></button>
@@ -387,6 +388,7 @@
       else if (act === "fav") { setFav(id, !isFav(id)); a.classList.toggle("on"); a.querySelector(".flex").textContent = isFav(id) ? "في المفضلة" : "أضف للمفضلة"; refreshHearts(); }
       else if (act === "art") { closeSheet(); openList("a:" + it.artist.trim()); }
       else if (act === "new") { closeSheet(); setTimeout(() => newListSheet(id), 340); }
+      else if (act === "share") { Promise.resolve(N.share(id)).then((r) => { if (r && r !== "ok" && r !== "cancel") toast(r); else if (r === "ok") closeSheet(); }).catch(() => toast("ما قدرت أفتح المشاركة")); }
       else if (act === "del") deleteSheet(it);
     };
   }
@@ -413,7 +415,8 @@
   // ---------- sheets and overlays ----------
   let sheetOn = false;
   function openSheet(html) { const s = $("#sheet"); s.innerHTML = `<div class="grab"></div>${html}`; s.onclick = null; s.scrollTop = 0; s.classList.add("on"); $("#scrim").classList.add("on"); sheetOn = true; }
-  function closeSheet() { $("#sheet").classList.remove("on"); $("#scrim").classList.remove("on"); sheetOn = false; const a = document.activeElement; if (a && a.blur) a.blur(); }
+  let camStop = null;
+  function closeSheet() { if (camStop) camStop(); $("#sheet").classList.remove("on"); $("#scrim").classList.remove("on"); sheetOn = false; const a = document.activeElement; if (a && a.blur) a.blur(); }
   $("#scrim").addEventListener("click", closeSheet);
   $("#sheet").addEventListener("click", (e) => { if (e.target.closest("[data-x]")) closeSheet(); }, true);
   function pushOv(id) { const el = $("#" + id); if (!S.overlays.includes(id)) S.overlays.push(id); el.classList.add("on"); document.body.classList.add("ovl"); }
@@ -544,6 +547,15 @@
   $("#lPlay").addEventListener("click", toggle);
   $("#pPrev").addEventListener("click", () => step(-1));
   $("#pNext").addEventListener("click", () => step(1));
+  const skipBy = (s) => {
+    if (!S.cur) return;
+    if (S.mode === "video") { const d = dur(); video.currentTime = Math.max(0, Math.min(d || 1e9, (video.currentTime || 0) + s)); placeKnob(); }
+    else if (has("skip")) { N.skip(s); const d = dur(); S.ps.pos = Math.max(0, Math.min(d || 1e9, (S.ps.pos || 0) + s)); placeKnob(); }
+    else seekTo(Math.max(0, pos() + s));
+    buzz();
+  };
+  $("#pBack").addEventListener("click", () => skipBy(-10));
+  $("#pFwd").addEventListener("click", () => skipBy(10));
   $("#pClose").addEventListener("click", closePlayer);
 
   let playerOn = false;
@@ -1075,7 +1087,7 @@
     if (!v) { toast("اكتب اسم أغنية أو الصق رابط"); return; }
     $("#url").blur();
     if (isUrl(v)) openFormats(v);
-    else if (N.ios) openFormats("ytsearch1:" + v, { title: v, artist: "أول نتيجة في يوتيوب" });
+    else if (N.ios && !has("search")) openFormats("ytsearch1:" + v, { title: v, artist: "أول نتيجة في يوتيوب" });
     else if (has("search")) { pane = { type: "s", q: v, loading: true, shown: 6 }; renderPane(); N.search(v); }
     else toast("الصق رابط يبدأ بـ http أو https");
   });
@@ -1124,7 +1136,7 @@
     if (pane.f && pane.f.error) { el.innerHTML = head + `<div class="bad">${esc(pane.f.error)}</div>` + (pane.back ? `<button class="more pr" data-pback>ارجع للنتايج</button>` : ""); return; }
     const o = qOptions(); if (pane.pick >= o.length) pane.pick = 0;
     el.innerHTML = head + `<div class="qlist" role="radiogroup" aria-label="الجودة">${o.map((x, i) => `<button class="qo pr${i === pane.pick ? " on" : ""}" data-qi="${i}" role="radio" aria-checked="${i === pane.pick}"><span class="rd"></span><span class="tx"><b>${x.t}</b><span>${x.s}</span></span><span class="sz">${MB(x.z)}</span></button>`).join("")}</div>
-      <button class="go qgo pr" data-qgo>${N.ios ? "انسخ أمر التحميل" : `تحميل ${kind === "video" ? "الفيديو" : "الصوت"}`}</button>` + (pane.back ? `<button class="more pr" data-pback>ارجع للنتايج</button>` : "");
+      <button class="go qgo pr" data-qgo>${N.ios && !has("search") ? "انسخ أمر التحميل" : `تحميل ${kind === "video" ? "الفيديو" : "الصوت"}`}</button>` + (pane.back ? `<button class="more pr" data-pback>ارجع للنتايج</button>` : "");
   }
   $("#dlPane").addEventListener("click", (e) => {
     const t = e.target;
@@ -1190,6 +1202,43 @@
   });
   $("#clearJobs").addEventListener("click", () => { N.clearJobs(); loadJobs(); });
 
+  // ---------- iPhone: your computer downloads ----------
+  function renderPcBar() {
+    const el = $("#pcBar"); if (!el || !has("pcState")) return;
+    const pc = J(N.pcState(), {});
+    document.documentElement.classList.toggle("pcon", !!pc.on);
+    el.hidden = false;
+    el.className = pc.on ? "pcbar" : "pcbar card0";
+    el.innerHTML = pc.on
+      ? `<span class="dot${pc.online === false ? " off" : ""}"></span><span class="t">${pc.online === false ? `${esc(pc.name)} مو متصل الحين` : `التحميل عن طريق ${esc(pc.name)}`}</span>${pc.online === false ? `<button class="pill pr" id="pcRetry">جرّب</button>` : ""}`
+      : `<span class="fi">${icon("pc")}</span><span class="tx"><b>حمّل من داخل نَغَم</b><span>اربط كمبيوترك مرة وحدة، وبعدها تبحث وتختار الجودة وتنزل الأغنية في مكتبتك</span></span><button class="pill pr" id="pcLink2">اربط</button>`;
+  }
+  $("#pcBar").addEventListener("click", (e) => {
+    if (e.target.closest("#pcLink2")) pcSheet();
+    else if (e.target.closest("#pcRetry")) { N.pcCheck(); toast("أتأكد من كمبيوترك…"); }
+  });
+  function pcSheet() {
+    openSheet(`<h2 class="sh">اربط كمبيوترك</h2>
+      <ol class="steps"><li>في الكمبيوتر افتح نَغَم، وروح الإعدادات › ربط الآيفون.</li><li>وجّه الكاميرا على الكود اللي يطلع لك.</li></ol>
+      <div class="scan"><video playsinline muted autoplay></video><i></i><span class="ph" id="camMsg">أشغّل الكاميرا…</span></div>
+      <button class="go pr" id="pcPaste">أو الصق رابط الربط</button>
+      <p class="note">لازم تطبيق Tailscale يكون شغال في الآيفون والكمبيوتر، وبنفس الحساب.</p>`);
+    $("#pcPaste").onclick = () => Promise.resolve(N.paste()).then((t) => { if (t) N.pcPair(t); else toast("ما فيه شي منسوخ"); });
+    const v = $("#sheet video"), msg = $("#camMsg");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { msg.textContent = "الكاميرا ما تشتغل هنا، الصق الرابط بدالها"; return; }
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false }).then((st) => {
+      camStop = () => { st.getTracks().forEach((t) => t.stop()); camStop = null; };
+      v.srcObject = st; v.play().catch(() => {}); msg.textContent = "";
+      N.scanQR(v).then((t) => { if (t) { if (camStop) camStop(); toast("لقيت الكود، أربط…"); N.pcPair(t); } });
+    }).catch(() => { msg.textContent = "ما سمحت للكاميرا، الصق الرابط بدالها"; });
+  }
+  function onPc(d) {
+    if (d.error) toast(d.error, 6000);
+    if (d.paired) { closeSheet(); toast(`انربط ${d.name}. الحين ابحث وحمّل من هنا`, 5000); }
+    renderPcBar();
+    if (S.tab === "set") renderSettings();
+  }
+
   // ---------- settings ----------
   const sw = (key, on, t, d) => `<button class="it" data-sw="${key}" role="switch" aria-checked="${!!on}"><span class="tx"><b>${t}</b><span>${d}</span></span><span class="sw${on ? " on" : ""}"></span></button>`;
   function renderSettings() {
@@ -1211,6 +1260,13 @@
       </div>
       <div class="warn">${icon("info")}<span>${s.songDir || s.videoDir ? "التنزيلات الجديدة تروح للمجلدات اللي اخترتها وتطلع في تطبيقات الجوال الثانية." : "إذا ما اخترت مجلد، أحفظ داخل التطبيق. اختر مجلد عشان تشوف ملفاتك في مدير الملفات."}</span></div></div>`;
     }
+    if (has("pcState")) {
+      const pc = J(N.pcState(), {});
+      h += `<div class="grp"><h3>كمبيوترك</h3><div class="card">` + (pc.on
+        ? `<div class="it"><span class="fi">${icon("pc")}</span><span class="tx"><b>${esc(pc.name)}</b><span class="pcst${pc.online === false ? " off" : ""}">${pc.online === false ? "مو متصل الحين" : pc.online ? "متصل، والتحميل يصير عن طريقه" : "أتأكد من الاتصال…"}</span></span><button class="pill pr" id="pcOff">افصل</button></div>`
+        : `<button class="it" id="pcLink"><span class="fi">${icon("pc")}</span><span class="tx"><b>اربط كمبيوترك</b><span>تبحث وتحمّل من داخل نَغَم، وكمبيوترك يسوي التحميل</span></span></button>`)
+        + `</div></div>`;
+    }
     h += `<div class="grp"><h3>التنزيل</h3><div class="card">
         ${sw("dedupe", s.dedupe !== false, "تجاهل المكرر", "إذا الأغنية موجودة أخلي الأعلى جودة بس")}
       </div>
@@ -1225,6 +1281,8 @@
     $("#setBody").innerHTML = h;
   }
   $("#setBody").addEventListener("click", (e) => {
+    if (e.target.closest("#pcLink")) { pcSheet(); return; }
+    if (e.target.closest("#pcOff")) { N.pcForget(); toast("فصلت كمبيوترك"); return; }
     const s = e.target.closest("[data-sw]");
     if (s) {
       const k = s.dataset.sw, def = k === "askEach" ? false : true, on = !(S.settings[k] == null ? def : S.settings[k]);
@@ -1273,6 +1331,7 @@
       else if (name === "resume") { if (data.storage) { S.folders = data.storage; if (S.tab === "set") renderSettings(); } readPlayer(); loadJobs(); }
       else if (name === "lyrics") showLyrics(data);
       else if (name === "search") onSearch(data);
+      else if (name === "pc") onPc(data);
       else if (name === "formats") onFormats(data);
       else if (name === "folder") {
         if (data.storage) S.folders = data.storage;
@@ -1410,6 +1469,7 @@
   S.folders = boot.folders || {};
   S.version = boot.version || "2.2";
   setKind("audio");
+  renderPcBar();
   deskSetup();
   renderChips();
   syncShuf(); syncRep();

@@ -1,7 +1,7 @@
 /* نَغَم لايت للآيفون · يقوم بدور التطبيق الأصلي داخل المتصفح: المكتبة والتشغيل والإضافة */
 (() => {
   "use strict";
-  const VERSION = "2.2.1";
+  const VERSION = "2.3";
   const DBN = "nagham-lite", ST = { items: "items", files: "files", covers: "covers" };
   const emit = (name, data) => setTimeout(() => window.nagham && window.nagham.event(name, data), 0);
   document.documentElement.classList.add("ios");
@@ -53,6 +53,12 @@
     name = cleanTitle(name.replace(/_/g, " "));
     for (const sep of [" - ", " – ", " — ", " | "]) { const i = name.indexOf(sep); if (i > 0) return [name.slice(0, i).trim(), cleanTitle(name.slice(i + sep.length))]; }
     return ["", name];
+  };
+  const CHANNEL = /(music|records|official|topic|\btv\b|channel|ميوزك|قناة|تسجيلات|روتانا|rotana)/i;
+  const fromTitle = (title, artist) => {
+    const [a, t] = splitName(title || "");
+    if (a && t && a.split(/\s+/).length <= 4 && (!artist || CHANNEL.test(artist) || norm(a) === norm(artist))) return [a, t];
+    return [artist || "", title || ""];
   };
   const norm = (s) => cleanTitle(String(s || "").normalize("NFKC").toLowerCase().replace(/[ً-ْـ]/g, "")
     .replace(/[أإآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي")).replace(/\b(feat|ft)\.?\b.*/, "").replace(/[^\p{L}\p{N}]+/gu, "");
@@ -128,7 +134,7 @@
     const stem = (file.name || "").replace(/\.[^.]+$/, "");
     let title = cleanTitle(m.title || ""), artist = m.artist || m.albumArtist || "";
     if (!title) { const [a, t] = splitName(stem); title = t || stem || "بدون عنوان"; if (!artist) artist = a; }
-    else if (!artist) { const [a, t] = splitName(title); if (a) { artist = a; title = t; } }
+    else { const [a, t] = fromTitle(title, artist); artist = a; title = t; }
     const it = {
       kind: m.kind, title, artist: artist.trim(), album: m.kind === "audio" ? (m.album || "") : "", track: parseInt(m.track, 10) || 0,
       duration: m.duration || 0, ext: m.ext, codec: m.codec, lossless: !!m.lossless,
@@ -319,6 +325,126 @@
       video: [{ height: 1080, fps: 30, size: 0 }, { height: 720, fps: 30, size: 0 }, { height: 480, fps: 30, size: 0 }] });
   }
 
+  // ---------- your computer does the downloading ----------
+  // Nagham on Windows answers on a private Tailscale address; this phone keeps that address and a key.
+  const PCK = "nagham.pc";
+  let pc = (() => { try { return JSON.parse(localStorage.getItem(PCK) || "null"); } catch (_) { return null; } })();
+  let pcOnline = null, pcJobs = [], pcT = 0, jobSeq = 0;
+  const pcFetch = async (path, opt = {}, ms = 20000) => {
+    const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
+    try {
+      const r = await fetch(pc.url + path, { ...opt, signal: ctl.signal, headers: { ...(opt.headers || {}), "X-Nagham-Key": pc.key } });
+      if (r.status === 401 || r.status === 403) throw Object.assign(new Error("key"), { why: "الربط انتهى. اربط كمبيوترك من جديد من الإعدادات" });
+      if (!r.ok) throw new Error("http " + r.status);
+      return r;
+    } catch (e) {
+      if (!e.why) e.why = e.name === "AbortError" ? "الكمبيوتر ما رد. تأكد إنه شغال ونَغَم مفتوح فيه" : "ما وصلت لكمبيوترك. تأكد إنه شغال وإن Tailscale شغال في الجوال";
+      throw e;
+    } finally { clearTimeout(t); }
+  };
+  const pcJson = async (path, opt, ms) => (await pcFetch(path, opt, ms)).json();
+  function parsePair(text) {
+    const s = String(text || "").trim();
+    const m = s.match(/(https:\/\/[^\s#?]+)[^\s#]*#nagham=([A-Za-z0-9_-]{16,})(?:&n=([^\s&]*))?/);
+    if (!m) return null;
+    return { url: m[1].replace(/\/+$/, ""), key: m[2], name: m[3] ? decodeURIComponent(m[3]) : "" };
+  }
+  function pcState() { return JSON.stringify(pc ? { on: true, name: pc.name || "كمبيوترك", online: pcOnline } : { on: false }); }
+  async function pcCheck() {
+    if (!pc) { pcOnline = null; emit("pc", JSON.parse(pcState())); return; }
+    try { const h = await pcJson("/api/hello", {}, 8000); pcOnline = true; if (h.name && h.name !== pc.name) { pc.name = h.name; localStorage.setItem(PCK, JSON.stringify(pc)); } }
+    catch (e) { pcOnline = false; }
+    emit("pc", JSON.parse(pcState()));
+  }
+  async function pcPair(text) {
+    const p = parsePair(text);
+    if (!p) { emit("pc", { on: !!pc, error: "هذا مو رابط ربط نَغَم. خذه من نَغَم في الكمبيوتر، من الإعدادات › ربط الآيفون" }); return; }
+    const old = pc; pc = p;
+    try { const h = await pcJson("/api/hello", {}, 10000); pc.name = h.name || p.name || "كمبيوترك"; localStorage.setItem(PCK, JSON.stringify(pc)); pcOnline = true; plugPc(); emit("pc", { ...JSON.parse(pcState()), paired: true }); }
+    catch (e) { pc = old; emit("pc", { on: !!pc, error: e.why }); }
+  }
+  function pcForget() { pc = null; pcOnline = null; localStorage.removeItem(PCK); plugPc(); emit("pc", { on: false }); }
+
+  function pcSearch(q) {
+    pcJson("/api/search?q=" + encodeURIComponent(q), {}, 30000).then((d) => emit("search", { ...d, q }))
+      .catch((e) => emit("search", { q, error: e.why }));
+  }
+  function pcFormats(url) {
+    pcJson("/api/formats?url=" + encodeURIComponent(url), {}, 40000).then((d) => emit("formats", { ...d, url }))
+      .catch((e) => emit("formats", { url, error: e.why }));
+  }
+  function pcDownload(url, mode, fmt, height) {
+    const j = { id: ++jobSeq, url, mode, title: "", state: "queued", progress: 0, speed: 0, finished: false, pcId: 0 };
+    pcJobs.unshift(j);
+    pcJson("/api/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, mode, fmt: fmt || "", height: +height || 0 }) })
+      .then((d) => { j.pcId = d.id; pcPoll(); })
+      .catch((e) => { j.state = "error"; j.error = e.why; j.finished = true; emit("jobs"); });
+    return "بدأ التحميل في كمبيوترك، ويوصل المكتبة أول ما يخلص";
+  }
+  async function bringHome(j, r) {
+    j.state = "organizing"; j.progress = 100; emit("jobs");
+    try {
+      const res = await pcFetch("/api/file/" + r.id, {}, 15 * 60000);
+      const blob = await res.blob();
+      const file = new File([blob], r.name || "song", { type: blob.type || "" });
+      if (!ready) await readyP;
+      const sum = { added: 0, replaced: 0, duplicate: 0, skipped: 0, error: 0 };
+      sum[await importOne(file)]++;
+      j.result = sum; j.state = "done"; emit("library");
+      pcFetch("/api/file/" + r.id, { method: "DELETE" }).catch(() => {});
+    } catch (e) { j.state = "error"; j.error = e.why || "ما قدرت أنقل الملف للآيفون"; }
+    j.finished = true; emit("jobs");
+  }
+  async function pcPoll() {
+    clearTimeout(pcT);
+    const live = pcJobs.filter((j) => j.pcId && !j.finished && j.state !== "organizing");
+    if (!live.length) return;
+    try {
+      const list = await pcJson("/api/jobs", {}, 10000);
+      for (const j of live) {
+        const r = list.find((x) => x.id === j.pcId);
+        if (!r) { j.state = "error"; j.error = "الكمبيوتر ما عاد يعرف هالتحميل"; j.finished = true; continue; }
+        Object.assign(j, { title: r.title || j.title, current: r.title || "", progress: r.progress || 0, speed: r.speed || 0, state: r.state === "ready" ? j.state : r.state });
+        if (r.state === "error") { j.error = r.error || "ما اكتمل"; j.finished = true; }
+        else if (r.state === "ready") bringHome(j, r);
+      }
+    } catch (e) { /* the computer is busy or asleep; try again */ }
+    emit("jobs");
+    pcT = setTimeout(pcPoll, 1500);
+  }
+  function pcCancel(id) {
+    const j = pcJobs.find((x) => x.id === id); if (!j || j.finished) return;
+    if (j.pcId) pcFetch("/api/cancel/" + j.pcId, { method: "POST" }).catch(() => {});
+    j.state = "error"; j.error = "أوقفت التحميل"; j.finished = true; emit("jobs");
+  }
+  async function scanQR(video) {
+    if (!window.jsQR) await new Promise((ok, no) => { const s = document.createElement("script"); s.src = "jsqr.js"; s.onload = ok; s.onerror = no; document.head.appendChild(s); });
+    const c = document.createElement("canvas"), g = c.getContext("2d", { willReadFrequently: true });
+    return new Promise((done) => {
+      const tick = () => {
+        if (!video.isConnected || video.paused) return done("");
+        const w = video.videoWidth, h = video.videoHeight;
+        if (w && h) {
+          const k = Math.min(1, 640 / Math.max(w, h)); c.width = w * k; c.height = h * k;
+          g.drawImage(video, 0, 0, c.width, c.height);
+          const r = window.jsQR(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height, { inversionAttempts: "dontInvert" });
+          if (r && r.data) return done(r.data);
+        }
+        setTimeout(tick, 180);
+      };
+      tick();
+    });
+  }
+  // app.js asks has("search") etc. at the moment of use, so these come and go with the connection
+  function plugPc() {
+    const N = window.NaghamNative; if (!N) return;
+    if (pc) Object.assign(N, { search: pcSearch, formats: pcFormats, downloadWith: pcDownload, cancel: pcCancel,
+      jobs: () => JSON.stringify(pcJobs), clearJobs: () => { pcJobs = pcJobs.filter((j) => !j.finished); } });
+    else { delete N.search; Object.assign(N, { formats, downloadWith: aShellDownload, cancel: () => {}, jobs: () => "[]", clearJobs: () => {} }); }
+  }
+  const aShellDownload = (url, mode, fmt, height) => { copy(command(url, mode, +height || 0)); return SAID; };
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && pc) { pcCheck(); pcPoll(); } });
+
   // ---------- lyrics ----------
   const LK = (id) => "nagham.lyr." + id;
   const lyrSet = (o, text, source) => { text = String(text || "").replace(/\r/g, "").trim(); if (!text) return; if (/\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]/.test(text)) o.synced = text; else o.plain = text; o.source = source; };
@@ -329,7 +455,7 @@
     if (it && it.title) {
       const get = async (u) => { try { const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 12000); const r = await fetch(u, { signal: ctl.signal }); clearTimeout(t); return r.ok ? await r.json() : null; } catch (_) { return null; } };
       const take = (j) => { const sy = j && j.syncedLyrics || "", pl = j && j.plainLyrics || ""; if (!sy && !pl) return false; out.synced = sy; out.plain = pl; out.source = "lrclib"; return true; };
-      const e = encodeURIComponent, title = cleanTitle(it.title), artist = it.artist || "", dur = Math.round(it.duration || 0);
+      const e = encodeURIComponent, [artist, t0] = fromTitle(it.title, it.artist || ""), title = cleanTitle(t0).replace(/\s*\.{2,}.*$/, "").trim() || cleanTitle(t0), dur = Math.round(it.duration || 0);
       let ok = false;
       if (artist && dur) ok = take(await get(`https://lrclib.net/api/get?track_name=${e(title)}&artist_name=${e(artist)}&duration=${dur}`));
       if (!ok) {
@@ -337,6 +463,10 @@
         let best = null, gap = 1e9;
         for (const j of Array.isArray(a) ? a : []) { let g = dur ? Math.abs((j.duration || 0) - dur) : 0; if (j.syncedLyrics) g -= 0.5; if (g < gap && (!dur || g < 8)) { best = j; gap = g; } }
         if (best) ok = take(best);
+      }
+      if (!ok && artist) {
+        const a = await get(`https://lrclib.net/api/search?q=${e(title)}`);
+        for (const j of Array.isArray(a) ? a : []) if (!dur || Math.abs((j.duration || 0) - dur) < 8) { if (take(j)) { ok = true; break; } }
       }
       if (ok) try { localStorage.setItem(LK(id), JSON.stringify(out)); } catch (_) {}
     }
@@ -357,7 +487,8 @@
     library: () => JSON.stringify(listing()),
     jobs: () => "[]",
     formats,
-    downloadWith: (url, mode, fmt, height) => { copy(command(url, mode, +height || 0)); return SAID; },
+    downloadWith: aShellDownload,
+    pcState, pcPair, pcForget, pcCheck, scanQR,
     download: (url, mode) => { copy(command(url, mode, 0)); return SAID; },
     copyText: (t) => copy(String(t || "")),
     cancel: () => {}, clearJobs: () => {},
@@ -370,6 +501,16 @@
     toggle, pause: () => au.pause(), next, prev,
     seek: (sec) => { if (P.id) { au.currentTime = sec; posState(); } },
     skip, jump: (i) => load(i),
+    share: (id) => {
+      const it = byId(id), b = blobs.get(id);
+      if (!it || !b) return "الملف مو موجود.";
+      const mimeOf = { m4a: "audio/mp4", mp3: "audio/mpeg", aac: "audio/aac", flac: "audio/flac", wav: "audio/wav", ogg: "audio/ogg", opus: "audio/ogg", mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm" };
+      const ext = (it.ext || (it.name || "").split(".").pop() || (it.kind === "video" ? "mp4" : "m4a")).toLowerCase();
+      const base = [it.artist, it.title].filter(Boolean).join(" - ").replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 120) || "nagham";
+      const f = new File([b], `${base}.${ext}`, { type: b.type || it.mime || mimeOf[ext] || "application/octet-stream" });
+      if (!navigator.canShare || !navigator.canShare({ files: [f] })) return "جهازك ما يدعم المشاركة من هنا.";
+      return navigator.share({ files: [f], title: it.title }).then(() => "ok", (e) => (e && e.name === "AbortError" ? "cancel" : "ما قدرت أفتح المشاركة"));
+    },
     sleep,
     player: () => JSON.stringify({ id: P.id, index: P.index, pos: au.currentTime || 0, dur: isFinite(au.duration) ? au.duration : (byId(P.id)?.duration || 0),
       playing: !!P.id && !au.paused, loading: P.loading, qgen: P.qgen, error: P.error, sleepAt: P.sleepAt, sleepEnd: P.sleepEnd }),
@@ -393,5 +534,6 @@
     },
     engineVersion: () => { storageNote().then((s) => emit("engine", { label: engineLabel(s) })); },
   };
+  plugPc(); if (pc) setTimeout(pcCheck, 300);
   loadAll().then(readyResolve).catch(() => { ready = true; readyResolve(); toastMsg("ما قدرت أفتح مكتبة نَغَم في المتصفح."); });
 })();
