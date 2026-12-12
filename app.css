@@ -518,6 +518,7 @@ body.desk .qo .tx b{padding-left:64px}
 body.desk .toast{left:calc((100% - var(--sw)) / 2 - 230px);right:auto;width:460px;bottom:calc(var(--bh) + 20px)}
 
 /* iPhone and iPad */
+html.ios,html.ios body{height:100vh;height:100lvh}
 .ios #tStu,.ios #bVol{display:none}
 .guide{margin:4px 20px 16px;padding:18px;border-radius:20px;background:var(--s1);font-size:14px;line-height:24px;color:var(--sub)}
 .guide b{display:block;color:var(--tx);font-size:16px;margin-bottom:6px}
