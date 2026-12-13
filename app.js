@@ -39,7 +39,7 @@
   const byId = (id) => S.byId.get(id);
 
   // his own things: favourites, playlists, studio settings, presets, choices
-  const D = { fav: [], lists: [], fx: {}, presets: [], prefs: { shuffle: false, repeat: 0, lOff: 0, lSize: 28 }, resume: {} };
+  const D = { fav: [], lists: [], fx: {}, presets: [], prefs: { shuffle: false, repeat: 0, lOff: 0, lSize: 28, bgMove: true, bgPulse: true }, resume: {}, lyrRate: {} };
   const loadData = () => {
     let raw = has("load") ? N.load("data") : null;
     if (!raw) { try { raw = localStorage.getItem("nagham.data"); } catch (_) {} }
@@ -487,7 +487,7 @@
   const toggle = () => {
     if (!S.cur) return;
     if (S.mode === "video") { video.paused ? video.play().catch(() => {}) : video.pause(); }
-    else { N.toggle(); S.ps.playing = !S.ps.playing; sync(); }
+    else { if (S.ps.playing) { CLK.pos = clockAt(performance.now()); CLK.playing = false; } N.toggle(); S.ps.playing = !S.ps.playing; sync(); }
   };
   const step = (d) => {
     const i = S.qi + d;
@@ -496,7 +496,25 @@
     jumpTo(i);
   };
   const jumpTo = (i) => { if (S.queue[i] == null) return; const it = byId(S.queue[i]); if (S.mode === "video" || (it && it.kind === "video")) play(S.queue[i]); else { S.qi = i; N.jump(i); S.ps.pos = 0; setNow(it); } };
-  const seekTo = (sec) => { if (S.mode === "video") video.currentTime = sec; else { N.seek(sec); S.ps.pos = sec; } placeKnob(); };
+  const seekTo = (sec) => { if (S.mode === "video") video.currentTime = sec; else { N.seek(sec); S.ps.pos = sec; CLK.pos = sec; CLK.at = performance.now(); CLK.err = 0; } placeKnob(); };
+  // a smooth clock for the words and the background: the native player is read every 300 ms, this runs on in between
+  const CLK = { id: null, pos: 0, at: 0, err: 0, rate: 1, playing: false, rp: 0, rt: 0 };
+  function clockAt(now) {
+    if (!CLK.playing) return CLK.pos;
+    const dt = Math.max(0, (now - CLK.at) / 1000);
+    return CLK.pos + Math.min(dt, 0.9) * CLK.rate + CLK.err * (1 - Math.exp(-dt / 0.4));
+  }
+  function clockFeed(st) {
+    const now = performance.now(), at = +st.pos || 0, playing = !!st.playing && !st.loading;
+    if (st.id !== CLK.id || !playing || !CLK.playing) { Object.assign(CLK, { id: st.id, pos: at, at: now, err: 0, playing, rp: at, rt: now }); return; }
+    // how fast the song really moves (the studio can slow it down), measured between reads
+    const dr = (now - CLK.rt) / 1000;
+    if (dr > 0.25) { const m = (at - CLK.rp) / dr; if (m > 0.3 && m < 2.5) CLK.rate += (m - CLK.rate) * 0.3; CLK.rp = at; CLK.rt = now; }
+    const pred = clockAt(now), e = at - pred;
+    if (Math.abs(e) > 0.6) { Object.assign(CLK, { pos: at, at: now, err: 0, rp: at, rt: now }); return; }
+    CLK.pos = pred; CLK.at = now; CLK.err = Math.max(-0.35, Math.min(0.35, e));
+  }
+  const spos = () => S.mode === "video" ? (video.currentTime || 0) : (S.cur && CLK.id === S.cur.id ? clockAt(performance.now()) : pos());
 
   video.addEventListener("ended", () => { if (D.prefs.repeat === 2) { video.currentTime = 0; video.play(); } else step(1); });
   video.addEventListener("error", () => { if (video.getAttribute("src") && S.mode === "video") toast("ما قدرت أشغّل هالفيديو هنا."); });
@@ -524,11 +542,20 @@
       cov.className = "cover"; cov.setAttribute("style", artStyle(it)); cov.innerHTML = artInner(it) + `<span class="fxb" id="fxb" hidden></span>`;
     }
     syncFav();
-    if (changed) { applyPalette(it); applySongFx(it); if (lyrOn) loadLyrics(); resumeCheck(it); }
+    if (changed) { applyPalette(it); applySongFx(it); if (lyrOn) loadLyrics(); resumeCheck(it); needBeats(); }
     updateFxBadge();
     sync();
   }
 
+  let rafOn = false;
+  function frame() {
+    const go = !document.hidden && (lyrOn || playerOn) && S.cur && (!isPaused() || PK > 0.01);
+    if (!go) { rafOn = false; return; }
+    if (lyrOn) tickLyrics();
+    pulseStep();
+    requestAnimationFrame(frame);
+  }
+  function wake() { if (!rafOn && !document.hidden && (lyrOn || playerOn) && S.cur && !isPaused()) { rafOn = true; requestAnimationFrame(frame); } }
   function sync() {
     const p = isPaused();
     document.body.classList.toggle("still", (p && !(S.mode === "audio" && S.ps.loading)) || document.hidden);
@@ -537,7 +564,7 @@
     const lab = p ? "تشغيل" : "إيقاف مؤقت";
     $("#miniPlay").setAttribute("aria-label", lab); $("#pPlay").setAttribute("aria-label", lab); $("#lPlay").setAttribute("aria-label", lab);
     $("#mini").classList.toggle("loading", !!(S.mode === "audio" && S.ps.loading));
-    placeKnob(); miniRing();
+    placeKnob(); miniRing(); wake();
   }
   function miniRing() { const d = dur(); $("#miniRing").style.strokeDashoffset = String(125.66 * (1 - (d ? Math.min(1, pos() / d) : 0))); }
 
@@ -561,7 +588,7 @@
   $("#pClose").addEventListener("click", closePlayer);
 
   let playerOn = false;
-  function openPlayer() { if (!S.cur) return; playerOn = true; $("#player").classList.add("on"); $("#player").setAttribute("aria-hidden", "false"); document.body.classList.add("full"); sync(); }
+  function openPlayer() { if (!S.cur) return; playerOn = true; needBeats(); $("#player").classList.add("on"); $("#player").setAttribute("aria-hidden", "false"); document.body.classList.add("full"); sync(); }
   function closePlayer() { playerOn = false; $("#player").classList.remove("on"); $("#player").setAttribute("aria-hidden", "true"); document.body.classList.remove("full"); }
   // ---------- swipes: down closes the player, sideways goes back from a list, sideways on the cover changes song ----------
   (() => {
@@ -720,6 +747,7 @@
     const st = J(N.player(), {});
     const prev = S.ps;
     S.ps = st;
+    clockFeed(st);
     if (S.mode !== "audio") return;
     if (!st.id) {
       if (S.cur && S.cur.kind === "audio" && !st.loading) { S.cur = null; $("#mini").hidden = true; closePlayer(); }
@@ -790,6 +818,39 @@
   const hslStr = (h, s, l) => `hsl(${Math.round(h)} ${Math.round(s * 100)}% ${Math.round(l * 100)}%)`;
   function fallbackPal(it) { const base = tint(it.artist || it.title); const rgb = [1, 3, 5].map((i) => parseInt(base.substr(i, 2), 16)); const [h, s] = hsl(...rgb);
     return [hslStr(h, Math.max(0.45, s), 0.4), hslStr((h + 20) % 360, Math.max(0.4, s), 0.24), hslStr((h + 340) % 360, Math.max(0.45, s), 0.5), hslStr(h, 0.5, 0.07)]; }
+  // the background pulses with the song's strong beats (worked out once per song on the device)
+  const BEAT = { id: null, want: null, fps: 20, data: null };
+  let PK = 0, pkT = 0, pkI = -1, pkShown = -1;
+  function needBeats() {
+    if (!D.prefs.bgPulse || !S.cur || S.cur.kind !== "audio" || !has("beats")) return;
+    if (BEAT.id === S.cur.id || BEAT.want === S.cur.id) return;
+    BEAT.want = S.cur.id; BEAT.id = null; BEAT.data = null; pkI = -1;
+    N.beats(S.cur.id);
+  }
+  function onBeats(d) {
+    if (!d || d.id !== BEAT.want) return;
+    BEAT.want = null; BEAT.id = d.id; BEAT.fps = d.fps || 20;
+    try { BEAT.data = d.error || !d.data ? null : Uint8Array.from(atob(d.data), (c) => c.charCodeAt(0)); } catch (_) { BEAT.data = null; }
+  }
+  function pulseStep() {
+    const now = performance.now(), dt = pkT ? Math.min(0.1, (now - pkT) / 1000) : 0; pkT = now;
+    PK *= Math.exp(-dt / 0.2);
+    if (D.prefs.bgPulse && BEAT.data && S.cur && BEAT.id === S.cur.id && S.mode === "audio" && !isPaused()) {
+      const i = Math.floor(spos() * BEAT.fps);
+      if (pkI < 0 || i < pkI || i - pkI > 8) pkI = i - 1;
+      for (let k = pkI + 1; k <= i && k < BEAT.data.length; k++) PK = Math.max(PK, BEAT.data[k] / 255);
+      pkI = i;
+    }
+    if (PK < 0.004) PK = 0;
+    if (Math.abs(PK - pkShown) < 0.004) return;
+    pkShown = PK;
+    for (const el of BG) { el.w.style.transform = PK ? `scale(${(1 + 0.09 * PK).toFixed(4)})` : ""; el.f.style.opacity = (0.7 * PK).toFixed(3); }
+  }
+  const BG = ["#pbg", "#lbg"].map((q) => ({ w: $(q + " .bgw"), f: $(q + " .bgf") }));
+  function applyLook() {
+    document.body.classList.toggle("nomove", !D.prefs.bgMove);
+    if (!D.prefs.bgPulse) { PK = 0; pulseStep(); } else needBeats();
+  }
   function setPal(p) { for (const el of [$("#pbg"), $("#lbg")]) { el.style.setProperty("--b1", p[0]); el.style.setProperty("--b2", p[1]); el.style.setProperty("--b3", p[2]); el.style.setProperty("--base", p[3]); } }
   function applyPalette(it) {
     const cached = S.pal.get(it.id);
@@ -856,6 +917,27 @@
     if (S.mode === "video") { video.playbackRate = stu.ab ? 1 : stu.v.speed; video.preservesPitch = !stu.v.linked; return; }
     if (has("fx")) N.fx(JSON.stringify(toNative(stu.ab ? PLAIN : stu.v)));
     updateFxBadge();
+  }
+  // a studio copy's title ends with its label, like "(بطيء ٠٫٨٩×)": read it back to get the original title and how much it was slowed
+  const numAr = (t) => +String(t).replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace("٫", ".");
+  function fxLabel(p) {
+    p = String(p).trim();
+    const m = p.match(/^(?:بطيء|سريع)\s*([٠-٩0-9]+(?:[٫.][٠-٩0-9]+)?)\s*×$/);
+    if (m) return numAr(m[1]) || 1;
+    if (p === "معدّلة" || p === "معدلة") return 1;
+    const pr = [...BUILT, ...D.presets].find((x) => x.name === p && x.id !== "orig");
+    return pr ? ((pr.v && pr.v.speed) || 1) : null;
+  }
+  function studioOf(title) {
+    let base = String(title || ""), rate = 1, m;
+    const labels = [];
+    while ((m = base.match(/\s*\(([^()]*)\)\s*$/))) {
+      const parts = m[1].split(" + "), sp = parts.map(fxLabel);
+      if (sp.some((x) => x == null)) break;
+      sp.forEach((x) => { rate *= x; }); labels.unshift(...parts.map((x) => x.trim()));
+      base = base.slice(0, m.index);
+    }
+    return { base: base.trim() || String(title || ""), rate, labels };
   }
   function fxName(v) {
     if (isPlain(v)) return "";
@@ -1021,7 +1103,15 @@
   $("#sExport").addEventListener("click", () => {
     if (!S.cur || isPlain(stu.v)) { toast("عدّل شي أول، بعدين صدّر"); return; }
     if (!has("exportFx")) { toast("التصدير يشتغل في نسخة الجوال والكمبيوتر"); return; }
-    N.exportFx(S.cur.id, JSON.stringify({ ...toNative(stu.v), reverbPct: stu.v.reverb, eightDPct: stu.v.eightD, lofiPct: stu.v.lofi, name: fxName(stu.v) }));
+    // a copy of a copy: one label for the total, not "(بطيء ٠٫٨٩×) (بطيء ٠٫٨٩×)"
+    const st = studioOf(S.cur.title), nm = fxName(stu.v) || "معدّلة";
+    let name = nm, base = "";
+    if (st.labels.length) {
+      base = st.base;
+      const speedOnly = (l) => /×$/.test(l);
+      name = st.labels.every(speedOnly) && speedOnly(nm) ? (fxName({ ...PLAIN, speed: +(st.rate * stu.v.speed).toFixed(2) }) || "معدّلة") : [...st.labels, nm].join(" + ");
+    }
+    N.exportFx(S.cur.id, JSON.stringify({ ...toNative(stu.v), reverbPct: stu.v.reverb, eightDPct: stu.v.eightD, lofiPct: stu.v.lofi, name, base }));
     toast("أجهّز النسخة المعدّلة… تنضاف لمكتبتك لما تخلص", 4000);
   });
   $("#tStu").addEventListener("click", () => { if (!S.cur) return; if (S.cur.kind === "video") { toast("الاستوديو للأغاني بس"); return; } renderStudio(); $("#studio").classList.add("on"); });
@@ -1031,7 +1121,7 @@
   // each line reads in its own language's direction: Arabic right to left, English left to right
   const lineDir = (t) => { const m = String(t || "").match(/[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]|[A-Za-z\u00C0-\u024F\u0400-\u04FF]/); return m && /[A-Za-z\u00C0-\u024F\u0400-\u04FF]/.test(m[0]) ? "ltr" : "rtl"; };
   let lyrOn = false, LY = null, lyrIdx = -2;
-  $("#tLyr").addEventListener("click", () => { if (!S.cur) return; lyrOn = true; $("#lyr").classList.add("on"); loadLyrics(); });
+  $("#tLyr").addEventListener("click", () => { if (!S.cur) return; lyrOn = true; $("#lyr").classList.add("on"); loadLyrics(); wake(); });
   $("#lClose").addEventListener("click", () => { lyrOn = false; $("#lyr").classList.remove("on"); });
   function loadLyrics() {
     const it = S.cur; if (!it) return;
@@ -1043,20 +1133,24 @@
     if (has("lyrics")) N.lyrics(it.id); else showLyrics({ id: it.id });
   }
   const SRC = { file: "من ملف بجانب الأغنية", tags: "من داخل الملف", lrclib: "من LRCLIB", pasted: "انت لصقتها" };
-  function parseLrc(t) {
+  function parseLrc(t, k) {
+    k = k || 1;
     const out = [];
     for (const line of t.split("\n")) {
       const stamps = [...line.matchAll(/\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g)];
       if (!stamps.length) continue;
       const text = line.replace(/\[[^\]]*\]/g, "").trim();
-      for (const m of stamps) out.push({ t: +m[1] * 60 + +m[2] + (m[3] ? +("0." + m[3]) : 0), text });
+      for (const m of stamps) out.push({ t: (+m[1] * 60 + +m[2] + (m[3] ? +("0." + m[3]) : 0)) * k, text });
     }
     out.sort((a, b) => a.t - b.t);
     const res = [];
     out.forEach((l, i) => {
       const next = out[i + 1] ? out[i + 1].t : l.t + 6;
       if (!l.text) { if (next - l.t > 5) res.push({ t: l.t, end: next, dots: true }); return; }
-      res.push({ t: l.t, end: next, text: l.text });
+      // each word's share of the line goes by its length, so long words take longer to fill
+      const ws = l.text.split(/\s+/), wt = ws.map((w) => w.length + 1), sum = wt.reduce((a, b) => a + b, 0);
+      let acc = 0; const cum = wt.map((x) => (acc += x) / sum);
+      res.push({ t: l.t, end: next, text: l.text, cum, sing: Math.min(Math.max(0.6, (next - l.t) * 0.92), Math.max(2.4, l.text.length * 0.17)) });
     });
     if (res.length && res[0].t > 6) res.unshift({ t: 0, end: res[0].t, dots: true });
     return res;
@@ -1067,7 +1161,8 @@
     $("#lSrc").textContent = SRC[d.source] || "";
     document.documentElement.style.setProperty("--lsz", D.prefs.lSize + "px");
     if (d.synced) {
-      LY = { id: d.id, lines: parseLrc(d.synced) }; lyrIdx = -2;
+      const k = d.source === "lrclib" && D.lyrRate[d.id] ? 1 / D.lyrRate[d.id] : 1;
+      LY = { id: d.id, lines: parseLrc(d.synced, k) }; lyrIdx = -2; litI = -1;
       $("#lbody").classList.remove("free");
       // the dots between verses follow the song's language, so an English song fills them left to right
       const ltr = LY.lines.filter((l) => l.text && lineDir(l.text) === "ltr").length, rtl = LY.lines.filter((l) => l.text && lineDir(l.text) === "rtl").length;
@@ -1087,8 +1182,8 @@
       if (can && !AUTO.has(d.id)) {
         AUTO.add(d.id);
         box.innerHTML = `<div class="empty lnone"><span class="lic">${icon("lyrics")}</span><b>أدوّر على الكلمات…</b><span class="ls">لحظات وتطلع لك</span><div class="lwait"><i></i></div></div>`;
-        LF = { id: d.id, q: cleanQ(S.cur), loading: true, auto: true };
-        N.lyricsSearch(d.id, LF.q);
+        LF = { ...lyrQuery(S.cur), id: d.id, loading: true, auto: true };
+        N.lyricsSearch(d.id, LF.qs);
         return;
       }
       box.innerHTML = `<div class="empty lnone"><span class="lic">${icon("lyrics")}</span><b>ما لقيت كلمات لهذي الأغنية</b><span class="ls">${can ? "دوّر عليها واختر الصحيحة، وتنطبق على الأغنية على طول" : "تقدر تلصقها بنفسك، وإذا فيها توقيت تمشي مع الصوت"}</span>
@@ -1100,50 +1195,117 @@
   // search LRCLIB by any words he types, list what comes back, and the one he taps becomes this song's words
   let LF = null;
   const AUTO = new Set();
-  const cleanQ = (it) => {
-    const a = String(it.artist || "").replace(/\s*-\s*topic$/i, "").replace(/vevo$/i, "").trim();
-    const t = String(it.title || "").replace(/\s*[([](official|lyric|lyrics|audio|video|music video|hd|hq|4k|visualizer|كليب|فيديو|حصري)[^)\]]*[)\]]/gi, "").trim();
-    return (a && !t.includes(a) ? a + " " : "") + t;
-  };
+  // the song as LRCLIB knows it: no studio label, no "Official Video", the singer's name with it
+  const JUNKW = /\s*[([](official|lyric|lyrics|audio|video|music video|hd|hq|4k|visualizer|remastered|كليب|فيديو|حصري)[^)\]]*[)\]]/gi;
+  function songRef(it) {
+    const st = studioOf(it.title);
+    let t = st.base.replace(JUNKW, "").replace(/\s*[|｜].*$/, "").trim(), a = String(it.artist || "").replace(/\s*-\s*topic$/i, "").replace(/vevo$/i, "").trim();
+    if (/^(unknown|غير معروف|<unknown>)$/i.test(a)) a = "";
+    const m = t.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+    if (m) { if (!a) { a = m[1].trim(); t = m[2].trim(); } else if (sim(m[1], a) >= 0.6) t = m[2].trim(); }
+    t = t.replace(/\s*[([]\s*(?:feat|ft)\.?\s[^)\]]*[)\]]/i, "").trim();
+    return { t, a, rate: st.rate, dur: +it.duration || 0 };
+  }
+  function lyrQuery(it) {
+    const ref = songRef(it), q = (ref.t + (ref.a ? " " + ref.a : "")).trim();
+    return { q, qs: JSON.stringify({ q, track: ref.t, artist: ref.a }), ref };
+  }
+  // how alike two names are, from 0 to 1: the words they share, or one written inside the other
+  const NORM = (x) => String(x || "").normalize("NFKC").toLowerCase().replace(/[ً-ٰٟـ]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي")
+    .replace(/[’'`]/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const STOPW = new Set(["the", "a", "an", "ft", "feat", "featuring", "and", "x", "with"]);
+  const toks = (x) => NORM(x).split(" ").filter((w) => w && !STOPW.has(w));
+  function sim(a, b) {
+    const A = toks(a), B = toks(b);
+    if (!A.length || !B.length) return 0;
+    const sb = new Set(B); let n = 0; for (const w of A) if (sb.has(w)) n++;
+    let d = 2 * n / (A.length + B.length);
+    const ca = A.join(""), cb = B.join("");
+    if (ca === cb) d = 1;
+    else if (Math.min(ca.length, cb.length) > 3 && (ca.includes(cb) || cb.includes(ca))) d = Math.max(d, 0.2 + 0.8 * Math.min(ca.length, cb.length) / Math.max(ca.length, cb.length));
+    return d;
+  }
+  // how one result fits his song: title and singer (either way round, some files have them swapped), and length
+  function judge(r, ref) {
+    let ts, as;
+    if (ref.free) { const q = toks(ref.free), have = new Set(toks(r.title + " " + r.artist)); ts = q.length ? q.filter((w) => have.has(w)).length / q.length : 0; as = ts; }
+    else {
+      const t1 = sim(r.title, ref.t), a1 = ref.a ? sim(r.artist, ref.a) : 0, t2 = ref.a ? sim(r.title, ref.a) : 0, a2 = ref.a ? sim(r.artist, ref.t) : 0;
+      [ts, as] = t2 + a2 > t1 + a1 + 0.2 ? [t2, a2] : [t1, a1];
+    }
+    // the original's length: a slowed copy is longer, so compare against what the original would be
+    let gap = Infinity, rate = 1;
+    if (ref.dur && r.duration) for (const k of ref.rate !== 1 ? [ref.rate, 1] : [1]) { const g = Math.abs(r.duration - ref.dur * k); if (g < gap) { gap = g; rate = k; } }
+    const noArtist = !ref.free && !ref.a;
+    const fits = gap <= 3, close = gap <= 2;
+    const keep = ref.free ? ts >= 0.6 : ts >= 0.5 && (noArtist || as >= 0.34 || (fits && ts >= 0.6));
+    const loose = !ref.free && ts >= 0.75;
+    const exact = !ref.free && r.synced && close && ts >= 0.85 && (as >= 0.6 || (noArtist && gap <= 1.5));
+    // the singer's name may be written in the other alphabet (عبدالمجيد / Abdul Majeed): then a close length and title are enough
+    const AR_ = /[\u0600-\u06FF]/, otherScript = !!ref.a && AR_.test(r.artist || "") !== AR_.test(ref.a);
+    const sure = exact || (!ref.free && r.synced && gap <= 1.5 && ts >= 0.85 && (as >= 0.34 || otherScript));
+    return { ts, as, gap, rate, keep, loose, exact, sure, tag: exact ? "exact" : r.synced ? (fits ? "sync" : ref.dur && r.duration ? "other" : "timed") : "plain" };
+  }
+  function ranked(items, ref) {
+    const all = items.map((r) => ({ ...r, j: judge(r, ref) }));
+    const order = { exact: 0, sync: 1, timed: 2, other: 3, plain: 4 };
+    const sort = (x) => x.sort((p, q) => order[p.j.tag] - order[q.j.tag] || (q.j.ts * 0.65 + q.j.as * 0.35) - (p.j.ts * 0.65 + p.j.as * 0.35) || p.j.gap - q.j.gap);
+    const keep = sort(all.filter((r) => r.j.keep));
+    if (keep.length) return { list: keep.slice(0, 12), near: false };
+    return { list: sort(all.filter((r) => r.j.loose)).slice(0, 6), near: true };
+  }
   function findLyrics(q, have) {
     const it = S.cur; if (!it || !has("lyricsSearch")) return;
-    q = q == null ? cleanQ(it) : q;
-    LF = have || { id: it.id, q, loading: true };
-    openSheet(`<h3>حمّل الكلمات</h3><form id="lfF" class="lfF"><input class="field" id="lfQ" value="${esc(q)}" placeholder="اسم الأغنية واسم الفنان" enterkeyhint="search"><button class="pr" aria-label="ابحث">${icon("search")}</button></form><div id="lfR"></div>`);
-    $("#lfF").onsubmit = (e) => { e.preventDefault(); const v = $("#lfQ").value.trim(); if (!v) return; $("#lfQ").blur(); LF = { id: it.id, q: v, loading: true }; renderFound(); N.lyricsSearch(it.id, v); };
+    const def = lyrQuery(it);
+    LF = have || { ...def, id: it.id, loading: true };
+    const shown = have ? have.q : def.q;
+    openSheet(`<h3>حمّل الكلمات</h3><form id="lfF" class="lfF"><input class="field" id="lfQ" dir="auto" value="${esc(shown)}" placeholder="اسم الأغنية واسم المغني" enterkeyhint="search"><button class="pr" aria-label="ابحث">${icon("search")}</button></form><div id="lfR"></div>`);
+    $("#lfF").onsubmit = (e) => {
+      e.preventDefault(); const v = $("#lfQ").value.trim(); if (!v) return; $("#lfQ").blur();
+      const d2 = lyrQuery(it);
+      LF = v === d2.q ? { ...d2, id: it.id, loading: true } : { id: it.id, q: v, qs: v, ref: { free: v, rate: d2.ref.rate, dur: d2.ref.dur }, loading: true };
+      renderFound(); N.lyricsSearch(it.id, LF.qs);
+    };
     $("#sheet").onclick = (e) => {
-      const b = e.target.closest("[data-lf]"); if (!b || !LF || !LF.items) return;
-      const r = LF.items[+b.dataset.lf]; if (!r) return;
-      b.classList.add("busy"); N.lyricsPick(LF.id, r.key);
+      const b = e.target.closest("[data-lf]"); if (!b || !LF || !LF.shown) return;
+      const r = LF.shown[+b.dataset.lf]; if (!r) return;
+      b.classList.add("busy"); LF.picked = r; keepRate(LF.id, r); N.lyricsPick(LF.id, r.key);
     };
     renderFound();
-    if (!have) N.lyricsSearch(it.id, q);
-    else if (!(have.items || []).length) setTimeout(() => { const f = $("#lfQ"); if (f) { f.focus(); f.select(); } }, 350);
+    if (!have) N.lyricsSearch(it.id, LF.qs);
+    else if (!(have.shown || []).length) setTimeout(() => { const f = $("#lfQ"); if (f) { f.focus(); f.select(); } }, 350);
   }
+  // timed words from the original, on a slowed copy: stretch the timing by the same amount
+  function keepRate(id, r) {
+    if (r.synced && r.j && Math.abs(r.j.rate - 1) > 0.001 && r.j.gap <= 3) D.lyrRate[id] = r.j.rate; else if (r.synced && r.j && r.j.tag === "other" && LF && LF.ref && LF.ref.rate !== 1) D.lyrRate[id] = LF.ref.rate; else delete D.lyrRate[id];
+    saveData();
+  }
+  const BADGE = { exact: ["ok", "مطابقة"], sync: ["on", "تمشي مع الأغنية"], timed: ["", "فيها توقيت"], other: ["warn", "توقيتها لنسخة ثانية"], plain: ["", "كلمات بس"] };
   function renderFound() {
     const el = $("#lfR"); if (!el || !LF) return;
     if (LF.loading) { el.innerHTML = `<div class="wait"><i></i>أدوّر على الكلمات…</div>`; return; }
     if (LF.error) { el.innerHTML = `<div class="bad">${esc(LF.error)}</div>`; return; }
-    const its = LF.items || [];
-    if (!its.length) { el.innerHTML = `<div class="bad">${LF.fromAuto ? "دوّرت وما لقيت شي بهالاسم. عدّل الاسم أو اكتبه بالإنجليزي وابحث" : "ما لقيت شي. جرّب اسم الأغنية لحاله، أو اكتبه بالإنجليزي"}</div>`; return; }
-    const d = S.cur && S.cur.duration;
-    el.innerHTML = its.map((r, i) => {
-      const near = d && r.duration && Math.abs(r.duration - d) <= 3;
-      return `<button class="lfr pr" data-lf="${i}"><span class="tx"><b class="t">${esc(r.title)}</b><span class="t">${esc(r.artist)}${r.duration ? ` · ${AR(fmt(r.duration))}` : ""}${near ? ` · <em>نفس مدة أغنيتك</em>` : ""}</span>${r.first ? `<i class="t" dir="${lineDir(r.first)}">${esc(r.first)}</i>` : ""}</span><span class="bd${r.synced ? " on" : ""}">${r.synced ? "تمشي مع الأغنية" : "كلمات بس"}</span></button>`;
-    }).join("");
+    const its = LF.shown || [];
+    if (!its.length) { el.innerHTML = `<div class="bad">${LF.ref && LF.ref.free ? "ما لقيت أغنية بهالكلمات. جرّب اسم الأغنية واسم المغني، أو اكتبهم بالإنجليزي" : "ما لقيت هالأغنية عند موقع الكلمات. جرّب تكتب اسمها واسم المغني بالإنجليزي أو بالعربي وابحث"}</div>`; return; }
+    const rate = LF.ref && LF.ref.rate !== 1 ? LF.ref.rate : 0;
+    el.innerHTML = (LF.near ? `<p class="lfn">ما لقيت نفس الأغنية بنفس المغني. هذي بنفس الاسم، تأكد قبل تختار</p>` : "")
+      + (rate ? `<p class="lfn">أغنيتك نسخة ${rate < 1 ? "مبطّأة" : "مسرّعة"} ${AR(rate.toFixed(2).replace(".", "٫"))}×، فأقارن بطول الأغنية الأصلية وأضبط توقيت الكلمات عليها</p>` : "")
+      + its.map((r, i) => {
+        const [cls, label] = BADGE[r.j.tag];
+        return `<button class="lfr pr${r.j.tag === "exact" ? " ex" : ""}" data-lf="${i}"><span class="tx"><b class="t">${esc(r.title)}</b><span class="t">${esc(r.artist)}${r.duration ? ` · ${AR(fmt(r.duration))}` : ""}</span>${r.first ? `<i class="t" dir="${lineDir(r.first)}">${esc(r.first)}</i>` : ""}</span><span class="bd ${cls}">${label}</span></button>`;
+      }).join("");
   }
   function onLyricsFound(d) {
-    if (!LF || d.id !== LF.id || d.q !== LF.q) return;
-    LF = { ...LF, loading: false, items: d.items || [], error: d.error || "" };
+    if (!LF || d.id !== LF.id || d.q !== LF.qs) return;
+    const rk = ranked(d.items || [], LF.ref || { free: LF.q, rate: 1, dur: 0 });
+    LF = { ...LF, loading: false, items: d.items || [], shown: rk.list, near: rk.near, error: d.error || "" };
     if (LF.auto) { autoSettle(); return; }
     renderFound();
   }
-  // a match he'd pick himself: same length as his song (within 3 seconds), timed words first
+  // put the words on by itself only when it's surely the same song: same title and singer, same length, with timing
   function autoSettle() {
-    const its = LF.items || [], dur = S.cur && S.cur.duration;
-    const near = dur ? its.filter((r) => r.duration && Math.abs(r.duration - dur) <= 3) : [];
-    const best = near.find((r) => r.synced) || near[0];
-    if (best && !LF.error) { N.lyricsPick(LF.id, best.key); return; }
+    const best = !LF.error && !LF.near ? (LF.shown || []).find((r) => r.j.sure) : null;
+    if (best) { LF.picked = best; keepRate(LF.id, best); N.lyricsPick(LF.id, best.key); return; }
     const id = LF.id, have = { ...LF, auto: false, fromAuto: true };
     LF = null;
     if (S.cur && S.cur.id === id) showLyrics({ id });
@@ -1153,43 +1315,55 @@
     if (!LF || d.id !== LF.id) return;
     if (LF.auto) {
       const have = { ...LF, auto: false, fromAuto: true }; LF = null;
-      if (d.error) { if (S.cur && S.cur.id === d.id) { showLyrics({ id: d.id }); if (lyrOn && !sheetOn) findLyrics(have.q, have); } return; }
-      toast(d.synced ? "لقيت الكلمات ونزّلتها، وتمشي مع الأغنية" : "لقيت الكلمات ونزّلتها"); return;
+      if (d.error) { delete D.lyrRate[d.id]; if (S.cur && S.cur.id === d.id) { showLyrics({ id: d.id }); if (lyrOn && !sheetOn) findLyrics(have.q, have); } return; }
+      toast(have.picked && have.picked.j.tag === "exact" ? "لقيت الكلمات المطابقة ونزّلتها، وتمشي مع الأغنية" : "لقيت الكلمات ونزّلتها، وتمشي مع الأغنية"); return;
     }
-    if (d.error) { toast(d.error); $$(".lfr.busy").forEach((b) => b.classList.remove("busy")); return; }
-    closeSheet(); LF = null; toast(d.synced ? "نزلت الكلمات، وتمشي مع الأغنية" : "نزلت الكلمات");
+    if (d.error) { delete D.lyrRate[d.id]; toast(d.error); $$(".lfr.busy").forEach((b) => b.classList.remove("busy")); return; }
+    const tag = LF.picked && LF.picked.j ? LF.picked.j.tag : d.synced ? "sync" : "plain";
+    closeSheet(); LF = null;
+    toast(!d.synced ? "نزلت الكلمات" : tag === "exact" || tag === "sync" ? "نزلت الكلمات، وتمشي مع الأغنية"
+      : "نزلت الكلمات. توقيتها لنسخة ثانية، فإذا تقدمت أو تأخرت اضبطها بأزرار التوقيت", 4500);
   }
   function pasteLyrics() {
     openSheet(`<h3>الصق الكلمات</h3><textarea class="field" id="lyTx" placeholder="الصق كلمات الأغنية هنا"></textarea><button class="solid pr" id="lyOk">احفظ</button>`);
-    $("#lyOk").onclick = () => { const t = $("#lyTx").value; closeSheet(); if (has("saveLyrics")) N.saveLyrics(S.cur.id, t); };
+    $("#lyOk").onclick = () => { const t = $("#lyTx").value; closeSheet(); delete D.lyrRate[S.cur.id]; saveData(); if (has("saveLyrics")) N.saveLyrics(S.cur.id, t); };
   }
   $("#llist").addEventListener("click", (e) => { const b = e.target.closest("[data-li]"); if (!b || !LY || !LY.lines) return; seekTo(Math.max(0, LY.lines[+b.dataset.li].t - D.prefs.lOff)); });
   $("#lMinus").addEventListener("click", () => { D.prefs.lOff = +(D.prefs.lOff - 0.5).toFixed(1); saveData(); toast(`توقيت الكلمات ${D.prefs.lOff > 0 ? "+" : ""}${D.prefs.lOff} ث`, 1500); tickLyrics(true); });
   $("#lPlus").addEventListener("click", () => { D.prefs.lOff = +(D.prefs.lOff + 0.5).toFixed(1); saveData(); toast(`توقيت الكلمات ${D.prefs.lOff > 0 ? "+" : ""}${D.prefs.lOff} ث`, 1500); tickLyrics(true); });
   $("#lFind").addEventListener("click", () => { if (has("lyricsSearch")) findLyrics(); else pasteLyrics(); });
   $("#lSize").addEventListener("click", () => { const z = [24, 28, 34]; D.prefs.lSize = z[(z.indexOf(D.prefs.lSize) + 1) % z.length] || 28; saveData(); document.documentElement.style.setProperty("--lsz", D.prefs.lSize + "px"); tickLyrics(true); });
+  let litI = -1;
   function tickLyrics(force) {
-    const d = dur(); $("#lpb").style.width = (d ? Math.min(1, pos() / d) * 100 : 0) + "%";
+    const d = dur(), now = spos(); $("#lpb").style.width = (d ? Math.min(1, now / d) * 100 : 0) + "%";
     if (!LY || !LY.lines) return;
-    const t = pos() + D.prefs.lOff;
+    const t = now + D.prefs.lOff;
     let i = -1; for (let k = 0; k < LY.lines.length; k++) { if (LY.lines[k].t <= t) i = k; else break; }
     const els = $("#llist").children;
     if (i !== lyrIdx || force) {
+      // the line before is done: full colour, and the lift comes off its words
+      if (lyrIdx >= 0 && els[lyrIdx] && lyrIdx !== i) els[lyrIdx].querySelectorAll(".w").forEach((w) => { w.style.setProperty("--p", "114%"); w.classList.remove("lit"); });
       lyrIdx = i;
       for (let k = 0; k < els.length; k++) { els[k].classList.toggle("on", k === i); els[k].classList.toggle("near", Math.abs(k - i) === 1); }
       const el = els[Math.max(0, i)];
       if (el) { const box = $("#lbody"); $("#llist").style.transform = `translateY(${-(el.offsetTop - box.clientHeight * 0.32)}px)`; }
+      for (let k = 0; k < els.length; k++) if (k !== i) els[k].querySelectorAll(".w").forEach((w) => { w.style.setProperty("--p", k < i ? "114%" : "-14%"); w.classList.remove("lit"); });
     }
     const cur = els[i], L = LY.lines[i];
     if (cur && L && !L.dots) {
-      const ws = cur.querySelectorAll(".w"), p = Math.min(1, (t - L.t) / Math.max(0.5, (L.end - L.t) * 0.9));
-      const upto = p * ws.length;
-      ws.forEach((w, k) => w.style.setProperty("--p", Math.max(0, Math.min(1, upto - k)) * 100 + "%"));
+      // a soft edge sweeps through each word, at the speed the line is sung
+      const ws = cur.querySelectorAll(".w"), p = Math.max(0, Math.min(1, (t - L.t) / L.sing)), cum = L.cum || [];
+      ws.forEach((w, k) => {
+        const a = k ? cum[k - 1] : 0, b = cum[k] || 1, x = Math.max(0, Math.min(1, (p - a) / Math.max(0.001, b - a)));
+        const v = (x * 128 - 14).toFixed(1) + "%";
+        if (w._p !== v) { w._p = v; w.style.setProperty("--p", v); }
+        const lit = x > 0;
+        if (w._l !== lit) { w._l = lit; w.classList.toggle("lit", lit); }
+      });
     } else if (cur && L && L.dots) {
       const p = (t - L.t) / Math.max(1, L.end - L.t);
-      cur.querySelectorAll("i").forEach((dt, k) => { dt.style.opacity = p > k / 3 ? 1 : 0.3; });
+      cur.querySelectorAll("i").forEach((dt, k) => { const x = Math.max(0, Math.min(1, p * 3 - k)); dt.style.opacity = (0.3 + 0.7 * x).toFixed(2); dt.style.transform = `scale(${(0.8 + 0.25 * x).toFixed(3)})`; });
     }
-    for (let k = 0; k < els.length; k++) if (k < i) els[k].querySelectorAll(".w").forEach((w) => w.style.setProperty("--p", "100%"));
   }
 
   // ---------- downloads ----------
@@ -1409,6 +1583,7 @@
   }
 
   // ---------- settings ----------
+  const psw = (key, on, t, d) => `<button class="it" data-pref="${key}" role="switch" aria-checked="${!!on}"><span class="tx"><b>${t}</b><span>${d}</span></span><span class="sw${on ? " on" : ""}"></span></button>`;
   const sw = (key, on, t, d) => `<button class="it" data-sw="${key}" role="switch" aria-checked="${!!on}"><span class="tx"><b>${t}</b><span>${d}</span></span><span class="sw${on ? " on" : ""}"></span></button>`;
   function renderSettings() {
     const s = S.settings, f = S.folders || {};
@@ -1436,6 +1611,10 @@
         : `<button class="it" id="pcLink"><span class="fi">${icon("pc")}</span><span class="tx"><b>اربط كمبيوترك</b><span>تبحث وتحمّل من داخل نَغَم، وكمبيوترك يسوي التحميل</span></span></button>`)
         + `</div></div>`;
     }
+    h += `<div class="grp"><h3>الشكل</h3><div class="card">
+        ${psw("bgMove", D.prefs.bgMove !== false, "حركة الخلفية", "ألوان الغلاف تتحرك ببطء ورا الأغنية والكلمات")}
+        ${has("beats") ? psw("bgPulse", D.prefs.bgPulse !== false, "نبض مع الإيقاع", "الخلفية تنبض مع الضربات القوية. إذا حسيت الجوال ثقل طفّها") : ""}
+      </div></div>`;
     h += `<div class="grp"><h3>التنزيل</h3><div class="card">
         ${sw("dedupe", s.dedupe !== false, "تجاهل المكرر", "إذا الأغنية موجودة أخلي الأعلى جودة بس")}
       </div>
@@ -1452,6 +1631,13 @@
   $("#setBody").addEventListener("click", (e) => {
     if (e.target.closest("#pcLink")) { pcSheet(); return; }
     if (e.target.closest("#pcOff")) { N.pcForget(); toast("فصلت كمبيوترك"); return; }
+    const pf = e.target.closest("[data-pref]");
+    if (pf) {
+      const k = pf.dataset.pref, on = D.prefs[k] === false;
+      D.prefs[k] = on; saveData(); applyLook();
+      pf.setAttribute("aria-checked", String(on)); $(".sw", pf).classList.toggle("on", on);
+      return;
+    }
     const s = e.target.closest("[data-sw]");
     if (s) {
       const k = s.dataset.sw, def = k === "askEach" ? false : true, on = !(S.settings[k] == null ? def : S.settings[k]);
@@ -1501,6 +1687,7 @@
       else if (name === "lyrics") showLyrics(data);
       else if (name === "lyricsFound") onLyricsFound(data);
       else if (name === "lyricsPicked") onLyricsPicked(data);
+      else if (name === "beats") onBeats(data);
       else if (name === "search") onSearch(data);
       else if (name === "preview") onPreview(data);
       else if (name === "pc") onPc(data);
@@ -1650,5 +1837,6 @@
   loadJobs();
   readPlayer();
   startPoll();
+  applyLook();
   setInterval(() => { if (!document.hidden && S.mode === "audio" && (S.ps.sleepAt || S.ps.sleepEnd)) sleepLabel(); }, 15000);
 })();

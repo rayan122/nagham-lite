@@ -1,5 +1,5 @@
 /* نَغَم لايت · يخلي التطبيق يفتح بدون نت ويجيب التحديثات بنفسه */
-const VERSION = "2.5.1";
+const VERSION = "2.6";
 const CACHE = "nagham-" + VERSION;
 const FILES = ["./", "app.css", "app.js", "apple-touch-icon.png", "fonts.css", "fonts/arabic-400.woff2", "fonts/arabic-500.woff2", "fonts/arabic-600.woff2", "fonts/arabic-700.woff2", "fonts/latin-400.woff2", "fonts/latin-500.woff2", "fonts/latin-600.woff2", "fonts/latin-700.woff2", "icon-192.png", "icon-512.png", "index.html", "ios.js", "jsqr.js", "manifest.webmanifest", "meta.js"];
 self.addEventListener("install", (e) => {

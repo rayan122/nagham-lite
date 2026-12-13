@@ -1,7 +1,7 @@
 /* نَغَم لايت للآيفون · يقوم بدور التطبيق الأصلي داخل المتصفح: المكتبة والتشغيل والإضافة */
 (() => {
   "use strict";
-  const VERSION = "2.5.1";
+  const VERSION = "2.6";
   const DBN = "nagham-lite", ST = { items: "items", files: "files", covers: "covers" };
   const emit = (name, data) => setTimeout(() => window.nagham && window.nagham.event(name, data), 0);
   document.documentElement.classList.add("ios");
@@ -63,6 +63,8 @@
   const norm = (s) => cleanTitle(String(s || "").normalize("NFKC").toLowerCase().replace(/[ً-ْـ]/g, "")
     .replace(/[أإآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي")).replace(/\b(feat|ft)\.?\b.*/, "").replace(/[^\p{L}\p{N}]+/gu, "");
   const normKey = (a, t) => norm(a) + "|" + norm(t);
+  // two song titles are the same song: equal once cleaned, or one is the other with a few words more
+  const sameName = (a, b) => { const x = norm(a), y = norm(b); if (!x || !y) return false; if (x === y) return true; const [s1, l1] = x.length < y.length ? [x, y] : [y, x]; return s1.length >= 3 && l1.includes(s1) && s1.length / l1.length >= 0.6; };
 
   // ---------- quality ----------
   const score = (it) => it.kind === "video" ? (it.height || 0) * 10 + (it.bitrate || 0) / 1e5 : it.lossless ? 100000 + (it.sampleRate || 0) / 100 : (it.bitrate || 0) / 1000;
@@ -533,7 +535,9 @@ registerProcessor("nagham-pitch", P);`;
     const out = { id, synced: "", plain: "", source: "" };
     try { const c = localStorage.getItem(LK(id)); if (c) { emit("lyrics", { ...JSON.parse(c), id }); return; } } catch (_) {}
     const it = byId(id);
-    if (it && it.title) {
+    // a studio copy (slowed or sped up) is left to the app's own search, which stretches the timing to fit
+    const studio = it && /\([^()]*(×|معدّلة)[^()]*\)\s*$/.test(it.title || "");
+    if (it && it.title && !studio) {
       const get = async (u) => { try { const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 12000); const r = await fetch(u, { signal: ctl.signal }); clearTimeout(t); return r.ok ? await r.json() : null; } catch (_) { return null; } };
       const take = (j) => { const sy = j && j.syncedLyrics || "", pl = j && j.plainLyrics || ""; if (!sy && !pl) return false; out.synced = sy; out.plain = pl; out.source = "lrclib"; return true; };
       const e = encodeURIComponent, [artist, t0] = fromTitle(it.title, it.artist || ""), title = cleanTitle(t0).replace(/\s*\.{2,}.*$/, "").trim() || cleanTitle(t0), dur = Math.round(it.duration || 0);
@@ -542,12 +546,13 @@ registerProcessor("nagham-pitch", P);`;
       if (!ok) {
         const a = await get(`https://lrclib.net/api/search?track_name=${e(title)}${artist ? "&artist_name=" + e(artist) : ""}`);
         let best = null, gap = 1e9;
-        for (const j of Array.isArray(a) ? a : []) { let g = dur ? Math.abs((j.duration || 0) - dur) : 0; if (j.syncedLyrics) g -= 0.5; if (g < gap && (!dur || g < 8)) { best = j; gap = g; } }
+        // only the same song: its title has to match, not just its length
+        for (const j of Array.isArray(a) ? a : []) { if (!sameName(j.trackName, title)) continue; let g = dur ? Math.abs((j.duration || 0) - dur) : 0; if (j.syncedLyrics) g -= 0.5; if (g < gap && (!dur || g < 8)) { best = j; gap = g; } }
         if (best) ok = take(best);
       }
       if (!ok && artist) {
         const a = await get(`https://lrclib.net/api/search?q=${e(title)}`);
-        for (const j of Array.isArray(a) ? a : []) if (!dur || Math.abs((j.duration || 0) - dur) < 8) { if (take(j)) { ok = true; break; } }
+        for (const j of Array.isArray(a) ? a : []) if (sameName(j.trackName, title) && (!dur || Math.abs((j.duration || 0) - dur) < 8)) { if (take(j)) { ok = true; break; } }
       }
       if (ok) try { localStorage.setItem(LK(id), JSON.stringify(out)); } catch (_) {}
     }
@@ -556,15 +561,21 @@ registerProcessor("nagham-pitch", P);`;
   // a search he types himself: list LRCLIB's matches, synced ones and the ones close to the song's length first
   const LFOUND = new Map();
   async function lyricsSearch(id, q) {
-    const it = byId(id), dur = Math.round((it && it.duration) || 0);
-    let a = null;
-    try { const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 12000); const r = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, { signal: ctl.signal }); clearTimeout(t); a = r.ok ? await r.json() : null; } catch (_) { a = null; }
-    if (!Array.isArray(a)) { emit("lyricsFound", { id, q, error: "ما قدرت أوصل لموقع الكلمات. تأكد من النت وجرب مرة ثانية" }); return; }
-    const score = (j) => (j.syncedLyrics ? 0 : 20) + (dur && j.duration ? Math.min(30, Math.abs(j.duration - dur)) : 10);
-    const items = a.filter((j) => j.syncedLyrics || j.plainLyrics).sort((x, y) => score(x) - score(y)).slice(0, 12).map((j) => {
+    // q is the words he typed, or {"q","track","artist"} from the app: then LRCLIB's title and artist fields are tried both ways round too
+    let words = q, track = "", artist = "";
+    if (String(q).trim().startsWith("{")) { try { const o = JSON.parse(q); words = o.q || ""; track = o.track || ""; artist = o.artist || ""; } catch (_) {} }
+    const e = encodeURIComponent, urls = [];
+    if (track) { urls.push(`https://lrclib.net/api/search?track_name=${e(track)}${artist ? "&artist_name=" + e(artist) : ""}`); if (artist) urls.push(`https://lrclib.net/api/search?track_name=${e(artist)}&artist_name=${e(track)}`); }
+    if (String(words).trim()) urls.push(`https://lrclib.net/api/search?q=${e(words)}`);
+    const get = async (u) => { try { const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 12000); const r = await fetch(u, { signal: ctl.signal }); clearTimeout(t); return r.ok ? await r.json() : null; } catch (_) { return null; } };
+    const got = await Promise.all(urls.map(get));
+    if (!got.some(Array.isArray)) { emit("lyricsFound", { id, q, error: "ما قدرت أوصل لموقع الكلمات. تأكد من النت وجرب مرة ثانية" }); return; }
+    const seen = new Set(), all = [];
+    for (const a of got) for (const j of Array.isArray(a) ? a : []) { if (!(j.syncedLyrics || j.plainLyrics) || seen.has(j.id)) continue; seen.add(j.id); all.push(j); }
+    const items = all.slice(0, 40).map((j) => {
       const key = "k" + j.id; LFOUND.set(key, j);
       const first = String(j.plainLyrics || String(j.syncedLyrics || "").replace(/\[[^\]]*\]/g, "")).split("\n").map((x) => x.trim()).find(Boolean) || "";
-      return { key, title: j.trackName || "", artist: j.artistName || "", duration: Math.round(j.duration || 0), synced: !!j.syncedLyrics, first: first.slice(0, 60) };
+      return { key, title: j.trackName || "", artist: j.artistName || "", album: j.albumName || "", duration: +j.duration || 0, synced: !!j.syncedLyrics, first: first.slice(0, 60) };
     });
     emit("lyricsFound", { id, q, items });
   }
@@ -580,6 +591,63 @@ registerProcessor("nagham-pitch", P);`;
     const o = { id, synced: "", plain: "", source: "pasted" }; lyrSet(o, text, "pasted");
     try { localStorage.setItem(LK(id), JSON.stringify(o)); } catch (_) {}
     emit("lyrics", o);
+  }
+
+  // ---------- where the strong beats fall, for the background to pulse with (one byte per 50 ms) ----------
+  const BK = (id) => "nagham.beats." + id;
+  function beatShape(e) {
+    const n = e.length, s = new Float64Array(n), FPS = 20;
+    let max = 1; for (const v of e) max = Math.max(max, v);
+    for (let i = 0; i < n; i++) {
+      const a = Math.max(0, i - FPS), b = Math.min(n - 1, i + FPS / 4);
+      let m = 0; for (let k = a; k <= b; k++) m += e[k]; m /= (b - a + 1);
+      const rise = i > 0 ? e[i] - e[i - 1] : 0;
+      s[i] = (Math.max(0, e[i] - 1.25 * m) + Math.max(0, rise) * 0.6) * Math.sqrt(e[i] / max);
+    }
+    const sorted = Array.from(s).sort((x, y) => x - y);
+    let top = sorted[Math.min(n - 1, Math.floor(n * 0.97))]; if (!(top > 0)) top = sorted[n - 1] > 0 ? sorted[n - 1] : 1;
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const peak = (i === 0 || s[i] >= s[i - 1]) && (i === n - 1 || s[i] >= s[i + 1]) && (i < 2 || s[i] >= s[i - 2]) && (i > n - 3 || s[i] >= s[i + 2]);
+      let v = peak ? Math.min(1, s[i] / top) : 0; if (v < 0.25) v = 0;
+      out[i] = Math.round(v * 255);
+    }
+    return out;
+  }
+  const BEATING = new Set();
+  async function beats(id) {
+    try {
+      const c = localStorage.getItem(BK(id)); if (c) { emit("beats", { id, fps: 20, data: c }); return; }
+      const b = blobs.get(id), it = byId(id);
+      if (!b || !it || it.kind === "video" || b.size > 80e6 || BEATING.has(id)) { emit("beats", { id, error: true }); return; }
+      BEATING.add(id);
+      const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      let ctx = null, rate = 8000;
+      for (const r of [8000, 22050]) { try { ctx = new OAC(1, r, r); rate = r; break; } catch (_) { ctx = null; } }
+      if (!ctx) throw 0;
+      const buf = await b.arrayBuffer();
+      const ab = await new Promise((ok, no) => { const p = ctx.decodeAudioData(buf, ok, no); if (p && p.catch) p.catch(no); });
+      const ch = [];
+      for (let k = 0; k < ab.numberOfChannels; k++) ch.push(ab.getChannelData(k));
+      const hop = Math.round(ab.sampleRate / 20), frames = Math.floor(ab.length / hop), e = new Float64Array(frames);
+      // low end only (kick and bass): two simple filters at about 150 Hz
+      const al = 1 - Math.exp(-2 * Math.PI * 150 / ab.sampleRate);
+      let y1 = 0, y2 = 0;
+      for (let f = 0; f < frames; f++) {
+        let sum = 0;
+        for (let k = f * hop, end = k + hop; k < end; k++) {
+          let x = 0; for (const c of ch) x += c[k]; x /= ch.length;
+          y1 += al * (x - y1); y2 += al * (y1 - y2); sum += y2 * y2;
+        }
+        e[f] = Math.sqrt(sum / hop) * 32768;
+      }
+      const env = beatShape(e);
+      let bin = ""; for (let k = 0; k < env.length; k++) bin += String.fromCharCode(env[k]);
+      const data = btoa(bin);
+      try { localStorage.setItem(BK(id), data); } catch (_) {}
+      emit("beats", { id, fps: 20, data });
+    } catch (_) { emit("beats", { id, error: true }); }
+    finally { BEATING.delete(id); }
   }
 
   // ---------- the bridge app.js talks to ----------
@@ -619,12 +687,12 @@ registerProcessor("nagham-pitch", P);`;
       playing: !!P.id && !au.paused, loading: P.loading, qgen: P.qgen, error: P.error, sleepAt: P.sleepAt, sleepEnd: P.sleepEnd }),
     queue: () => JSON.stringify(P.queue),
     mediaUrl: (id) => urlOf(id),
-    remove: (id) => { if (P.id === id) stopPlayer(); forget(id); removeStored(id).catch(() => {}); localStorage.removeItem(LK(id)); return true; },
+    remove: (id) => { if (P.id === id) stopPlayer(); forget(id); removeStored(id).catch(() => {}); localStorage.removeItem(LK(id)); localStorage.removeItem(BK(id)); return true; },
     pickFiles, pickFolder: pickFiles,
     paste: () => (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText().catch(() => "") : ""),
     setSetting: (k, v) => { settings[k] = v === "true" ? true : v === "false" ? false : v; saveSettings(); },
     setVolume: (v) => { const m = +v < 0.01; au.muted = m; const vd = document.getElementById("media"); if (vd) vd.muted = m; },
-    lyrics, saveLyrics, lyricsSearch, lyricsPick,
+    lyrics, saveLyrics, lyricsSearch, lyricsPick, beats,
     load: (k) => localStorage.getItem("nagham." + k),
     save: (k, v) => { try { localStorage.setItem("nagham." + k, v); } catch (_) {} },
     updateEngine: () => {
