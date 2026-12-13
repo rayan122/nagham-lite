@@ -262,7 +262,7 @@
     q.splice(at + 1, 0, ...add);
     S.queue = q; S.qi = at;
     if (has("setQueue")) N.setQueue(JSON.stringify(q), at);
-    buildStrip(); toast(`بتشتغل بعد هذي الأغنية (${AR(add.length)})`);
+    toast(`بتشتغل بعد هذي الأغنية (${AR(add.length)})`);
   }
 
   // drag to reorder inside a custom list
@@ -523,7 +523,6 @@
     syncFav();
     if (changed) { applyPalette(it); applySongFx(it); if (lyrOn) loadLyrics(); resumeCheck(it); }
     updateFxBadge();
-    buildStrip();
     sync();
   }
 
@@ -535,7 +534,7 @@
     const lab = p ? "تشغيل" : "إيقاف مؤقت";
     $("#miniPlay").setAttribute("aria-label", lab); $("#pPlay").setAttribute("aria-label", lab); $("#lPlay").setAttribute("aria-label", lab);
     $("#mini").classList.toggle("loading", !!(S.mode === "audio" && S.ps.loading));
-    buildStrip(); placeKnob(); miniRing();
+    placeKnob(); miniRing();
   }
   function miniRing() { const d = dur(); $("#miniRing").style.strokeDashoffset = String(125.66 * (1 - (d ? Math.min(1, pos() / d) : 0))); }
 
@@ -565,11 +564,11 @@
   (() => {
     let g = null;
     const layer = (t) => {
-      if (sheetOn) return null;
+      if (sheetOn) return t.closest("#sheet") && !t.closest("input,textarea,video,.chips,.hscroll") ? { el: $("#sheet"), dir: "down", close: closeSheet } : null;
       if ($("#studio").classList.contains("on")) return t.closest(".st-hd") ? { el: $("#studio"), dir: "down", close: () => $("#studio").classList.remove("on") } : null;
       if (lyrOn) return t.closest(".lhd") ? { el: $("#lyr"), dir: "down", close: () => { lyrOn = false; $("#lyr").classList.remove("on"); } } : null;
       if (playerOn) {
-        if (t.closest(".seek,.qsw,.tools,.trans,.fs,video")) return null;
+        if (t.closest(".seek,.tools,.trans,.fs,video")) return null;
         if (t.closest("#pCover") && S.queue.length > 1) return { el: $("#player"), dir: "any", cover: true, close: closePlayer };
         return { el: $("#player"), dir: "down", close: closePlayer };
       }
@@ -664,26 +663,15 @@
       S.queue = q; S.qi = at;
       if (has("setQueue")) N.setQueue(JSON.stringify(q), at);   // same song keeps playing from where it is
       else { const keep = pos(); N.play(JSON.stringify(q), at); setTimeout(() => { if (keep > 2) N.seek(keep); }, 900); }
-      buildStrip();
     }
     toast(D.prefs.shuffle ? "خلط ذكي: ما يكرر نفس الفنان ورا بعض" : "رجع الترتيب العادي", 2200);
   });
   function syncRep() { const r = D.prefs.repeat; $("#pRep").classList.toggle("on", r > 0); $("#repOne").textContent = r === 2 ? "١" : ""; $("#pRep").setAttribute("aria-label", ["تكرار مطفي", "تكرار القائمة", "تكرار الأغنية"][r]); }
   $("#pRep").addEventListener("click", () => { D.prefs.repeat = (D.prefs.repeat + 1) % 3; saveData(); syncRep(); toast(["التكرار مطفي", "يكرر القائمة", "يكرر هذي الأغنية"][D.prefs.repeat], 1800); });
 
-  // ---------- seek bar (moves inside the song) and the song strip above it (switches songs) ----------
-  const seekEl = $("#seek"), trk = $("#trk"), qsw = $("#qsw");
-  let drag = null, hot = 2, qdrag = null;
-  function buildStrip() {
-    const out = [];
-    for (let d = -2; d <= 2; d++) {
-      const it = byId(S.queue[S.qi + d]);
-      const cls = [d === 0 ? "mid" : "", (qdrag ? hot === d + 2 : d === 0) ? "hot" : "", it ? "" : "no"].join(" ");
-      out.push(`<div class="${cls}" data-d="${d}" dir="auto">${it ? esc(it.title) : ""}</div>`);
-    }
-    $("#strip").innerHTML = out.join("");
-    qsw.classList.toggle("off", !(S.cur && S.queue.length > 1));
-  }
+  // ---------- seek bar (moves inside the song) ----------
+  const seekEl = $("#seek"), trk = $("#trk");
+  let drag = null;
   const W = () => trk.clientWidth || 1;
   const setKnob = (x) => { $("#knob").style.left = x + "px"; };
   function placeKnob() {
@@ -691,7 +679,7 @@
     const d = dur(), p = d ? Math.min(1, pos() / d) : 0;
     setKnob(p * W()); $("#fill").style.width = p * 100 + "%";
     $("#tCur").textContent = fmt(pos()); $("#tLeft").textContent = "-" + fmt(Math.max(0, d - pos()));
-    if (!qdrag) $("#tHint").textContent = "";
+    $("#tHint").textContent = "";
     if (lyrOn) tickLyrics();
   }
   const xOf = (e) => { const r = trk.getBoundingClientRect(); return Math.min(r.width, Math.max(0, e.clientX - r.left)); };
@@ -716,34 +704,6 @@
   });
   seekEl.addEventListener("pointercancel", () => { drag = null; seekEl.classList.remove("drag"); placeKnob(); });
 
-  // the strip: tap a song, or slide along it and let go
-  const slotAt = (x) => {
-    const kids = [...$("#strip").children]; let best = 2, bd = 1e9;
-    kids.forEach((s, k) => { if (s.classList.contains("no")) return; const r = s.getBoundingClientRect(), c = r.left + r.width / 2, dd = Math.abs(c - x); if (dd < bd) { bd = dd; best = k; } });
-    return best;
-  };
-  qsw.addEventListener("pointerdown", (e) => {
-    if (!S.cur || qsw.classList.contains("off")) return;
-    qsw.setPointerCapture(e.pointerId);
-    qdrag = { x: e.clientX, moved: false }; hot = slotAt(e.clientX); qsw.classList.add("drag"); markHot();
-  });
-  qsw.addEventListener("pointermove", (e) => {
-    if (!qdrag) return;
-    if (Math.abs(e.clientX - qdrag.x) > 6) qdrag.moved = true;
-    const k = slotAt(e.clientX); if (k !== hot) { hot = k; buzz(); markHot(); }
-  });
-  function markHot() {
-    [...$("#strip").children].forEach((s, k) => s.classList.toggle("hot", k === hot));
-    $("#tHint").textContent = hot === 2 ? "" : "افلت عشان تشغّلها";
-  }
-  const endQ = (go) => {
-    if (!qdrag) return;
-    qdrag = null; qsw.classList.remove("drag");
-    if (go && hot !== 2) { buzz(); switchTo(S.qi + hot - 2); }
-    hot = 2; buildStrip(); placeKnob();
-  };
-  qsw.addEventListener("pointerup", () => endQ(true));
-  qsw.addEventListener("pointercancel", () => endQ(false));
   function switchTo(i) {
     if (S.queue[i] == null) return;
     jumpTo(i);
@@ -770,7 +730,7 @@
     if (!S.cur || S.cur.id !== st.id) {
       const it = byId(st.id);
       if (it) { S.qi = st.index >= 0 && S.queue[st.index] === st.id ? st.index : S.queue.indexOf(st.id); setNow(it); }
-    } else if (S.queue[st.index] === st.id && S.qi !== st.index) { S.qi = st.index; buildStrip(); }
+    } else if (S.queue[st.index] === st.id && S.qi !== st.index) { S.qi = st.index; }
     if (st.error && st.error !== S.lastErr) toast(st.error);
     S.lastErr = st.error;
     sleepLabel();

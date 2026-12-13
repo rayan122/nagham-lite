@@ -1,7 +1,7 @@
 /* نَغَم لايت للآيفون · يقوم بدور التطبيق الأصلي داخل المتصفح: المكتبة والتشغيل والإضافة */
 (() => {
   "use strict";
-  const VERSION = "2.3";
+  const VERSION = "2.4";
   const DBN = "nagham-lite", ST = { items: "items", files: "files", covers: "covers" };
   const emit = (name, data) => setTimeout(() => window.nagham && window.nagham.event(name, data), 0);
   document.documentElement.classList.add("ios");
@@ -277,6 +277,87 @@
   const prev = () => { if (au.currentTime > 3) au.currentTime = 0; else load(P.index - 1); };
   const skip = (s) => { if (!P.id) return; const d = isFinite(au.duration) ? au.duration : 1e9; au.currentTime = Math.min(d, Math.max(0, au.currentTime + s)); posState(); };
 
+  // ---------- studio: speed and linked pitch are the player's own (they keep going with the screen locked);
+  // the other effects run through Web Audio, built only the first time one of them is asked for ----------
+  let fx = { speed: 1, pitch: 0, bass: 0, treble: 0, reverb: 0, lofi: false, eightD: false };
+  let ctx = null, G = null;
+  const PS_CODE = `
+class P extends AudioWorkletProcessor {
+  static get parameterDescriptors() { return [{ name: "ratio", defaultValue: 1, minValue: 0.25, maxValue: 4 }]; }
+  constructor() { super(); this.b = [new Float32Array(65536), new Float32Array(65536)]; this.w = 0; this.ph = 0; this.W = Math.floor(sampleRate * 0.07); }
+  rd(b, at) { const M = 65535; at += 262144; const i = Math.floor(at), f = at - i; return b[i & M] * (1 - f) + b[(i + 1) & M] * f; }
+  process(ins, outs, prm) {
+    const inp = ins[0] || [], out = outs[0], r = prm.ratio[0], W = this.W;
+    const L = inp[0], R = inp[1] || inp[0], n = out[0].length;
+    for (let i = 0; i < n; i++) {
+      this.b[0][this.w] = L ? L[i] : 0; this.b[1][this.w] = R ? R[i] : 0;
+      this.ph += (1 - r) / W; if (this.ph >= 1) this.ph -= 1; else if (this.ph < 0) this.ph += 1;
+      const p1 = this.ph, p2 = (p1 + 0.5) % 1, g1 = Math.sin(Math.PI * p1), g2 = Math.sin(Math.PI * p2);
+      for (let c = 0; c < out.length; c++) { const b = this.b[c & 1]; out[c][i] = g1 * this.rd(b, this.w - p1 * W - 1) + g2 * this.rd(b, this.w - p2 * W - 1); }
+      this.w = (this.w + 1) & 65535;
+    }
+    return true;
+  }
+}
+registerProcessor("nagham-pitch", P);`;
+  const linked = () => Math.abs(fx.pitch - 12 * Math.log2(fx.speed || 1)) < 0.05;
+  const needsGraph = () => !!(fx.bass || fx.treble || fx.reverb || fx.lofi || fx.eightD || (!linked() && Math.abs(fx.pitch) > 0.05));
+  function wake() { if (ctx && ctx.state !== "running") ctx.resume().then(graph, () => {}); }
+  // the player is connected only once the context really runs, so a blocked context can never silence the song
+  function graph() {
+    if (!ctx || G || ctx.state !== "running") return;
+    const mk = (type, f, q) => { const n = ctx.createBiquadFilter(); n.type = type; n.frequency.value = f; if (q) n.Q.value = q; return n; };
+    const sec = 2.6, len = Math.floor(ctx.sampleRate * sec), ir = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.4); }
+    G = { src: ctx.createMediaElementSource(au), pitch: null, bass: mk("lowshelf", 100), treble: mk("highshelf", 3000), lofi: mk("lowpass", 22000, 0.5),
+      dry: ctx.createGain(), wet: ctx.createGain(), verb: ctx.createConvolver(), pan: ctx.createStereoPanner(), lfo: null, out: ctx.createGain() };
+    G.verb.buffer = ir;
+    G.bass.connect(G.treble); G.treble.connect(G.lofi);
+    G.lofi.connect(G.dry); G.lofi.connect(G.verb); G.verb.connect(G.wet);
+    G.dry.connect(G.pan); G.wet.connect(G.pan); G.pan.connect(G.out); G.out.connect(ctx.destination);
+    G.src.connect(G.bass);
+    if (ctx.audioWorklet) {
+      const url = URL.createObjectURL(new Blob([PS_CODE], { type: "text/javascript" }));
+      ctx.audioWorklet.addModule(url).then(() => { G.pitch = new AudioWorkletNode(ctx, "nagham-pitch", { outputChannelCount: [2] }); applyFx(); }).catch(() => {});
+    }
+    applyFx();
+  }
+  function applyFx() {
+    const sp = Math.max(0.5, Math.min(2, +fx.speed || 1)), lk = linked();
+    au.preservesPitch = !lk; au.webkitPreservesPitch = !lk;
+    au.defaultPlaybackRate = sp; au.playbackRate = sp;
+    if (!G) return;
+    const t = ctx.currentTime, want = !lk && Math.abs(fx.pitch) > 0.05 && G.pitch;
+    G.src.disconnect(); if (G.pitch) G.pitch.disconnect();
+    if (want) { G.src.connect(G.pitch); G.pitch.connect(G.bass); G.pitch.parameters.get("ratio").setValueAtTime(Math.pow(2, fx.pitch / 12), t); }
+    else G.src.connect(G.bass);
+    G.bass.gain.setTargetAtTime(+fx.bass || 0, t, 0.05);
+    G.treble.gain.setTargetAtTime(+fx.treble || 0, t, 0.05);
+    G.lofi.frequency.setTargetAtTime(fx.lofi ? 3600 : 22000, t, 0.05);
+    const wet = [0, 0.22, 0.4, 0.62][Math.max(0, Math.min(3, fx.reverb | 0))];
+    G.wet.gain.setTargetAtTime(wet, t, 0.05);
+    G.dry.gain.setTargetAtTime(1 - wet * 0.35, t, 0.05);
+    G.out.gain.setTargetAtTime(fx.lofi ? 0.9 : 1, t, 0.05);
+    if (fx.eightD && !G.lfo) {
+      G.lfo = ctx.createOscillator(); G.lfo.frequency.value = 0.125;
+      G.lfoD = ctx.createGain(); G.lfoD.gain.value = 0.85; G.lfo.connect(G.lfoD); G.lfoD.connect(G.pan.pan); G.lfo.start();
+    } else if (!fx.eightD && G.lfo) {
+      G.lfo.stop(); G.lfo.disconnect(); G.lfoD.disconnect(); G.lfo = null; G.pan.pan.setValueAtTime(0, t);
+    }
+  }
+  function setFx(json) {
+    try { fx = { ...fx, ...JSON.parse(json) }; } catch (_) { return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!ctx && AC && needsGraph()) {
+      try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (_) {}
+      ctx = new AC({ latencyHint: "playback" });
+    }
+    applyFx(); wake(); graph();
+  }
+  au.addEventListener("play", wake);
+  document.addEventListener("pointerdown", wake, true);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && !au.paused) wake(); });
+
   // ---------- updates ----------
   let reloadWanted = false, swReg = null;
   const nothingPlays = () => au.paused && (() => { const v = document.getElementById("media"); return !v || v.paused; })();
@@ -511,7 +592,7 @@
       if (!navigator.canShare || !navigator.canShare({ files: [f] })) return "جهازك ما يدعم المشاركة من هنا.";
       return navigator.share({ files: [f], title: it.title }).then(() => "ok", (e) => (e && e.name === "AbortError" ? "cancel" : "ما قدرت أفتح المشاركة"));
     },
-    sleep,
+    sleep, fx: setFx,
     player: () => JSON.stringify({ id: P.id, index: P.index, pos: au.currentTime || 0, dur: isFinite(au.duration) ? au.duration : (byId(P.id)?.duration || 0),
       playing: !!P.id && !au.paused, loading: P.loading, qgen: P.qgen, error: P.error, sleepAt: P.sleepAt, sleepEnd: P.sleepEnd }),
     queue: () => JSON.stringify(P.queue),
