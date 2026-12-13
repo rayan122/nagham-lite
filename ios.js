@@ -1,7 +1,7 @@
 /* نَغَم لايت للآيفون · يقوم بدور التطبيق الأصلي داخل المتصفح: المكتبة والتشغيل والإضافة */
 (() => {
   "use strict";
-  const VERSION = "2.4";
+  const VERSION = "2.5";
   const DBN = "nagham-lite", ST = { items: "items", files: "files", covers: "covers" };
   const emit = (name, data) => setTimeout(() => window.nagham && window.nagham.event(name, data), 0);
   document.documentElement.classList.add("ios");
@@ -553,6 +553,28 @@ registerProcessor("nagham-pitch", P);`;
     }
     emit("lyrics", out);
   }
+  // a search he types himself: list LRCLIB's matches, synced ones and the ones close to the song's length first
+  const LFOUND = new Map();
+  async function lyricsSearch(id, q) {
+    const it = byId(id), dur = Math.round((it && it.duration) || 0);
+    let a = null;
+    try { const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 12000); const r = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, { signal: ctl.signal }); clearTimeout(t); a = r.ok ? await r.json() : null; } catch (_) { a = null; }
+    if (!Array.isArray(a)) { emit("lyricsFound", { id, q, error: "ما قدرت أوصل لموقع الكلمات. تأكد من النت وجرب مرة ثانية" }); return; }
+    const score = (j) => (j.syncedLyrics ? 0 : 20) + (dur && j.duration ? Math.min(30, Math.abs(j.duration - dur)) : 10);
+    const items = a.filter((j) => j.syncedLyrics || j.plainLyrics).sort((x, y) => score(x) - score(y)).slice(0, 12).map((j) => {
+      const key = "k" + j.id; LFOUND.set(key, j);
+      const first = String(j.plainLyrics || String(j.syncedLyrics || "").replace(/\[[^\]]*\]/g, "")).split("\n").map((x) => x.trim()).find(Boolean) || "";
+      return { key, title: j.trackName || "", artist: j.artistName || "", duration: Math.round(j.duration || 0), synced: !!j.syncedLyrics, first: first.slice(0, 60) };
+    });
+    emit("lyricsFound", { id, q, items });
+  }
+  function lyricsPick(id, key) {
+    const j = LFOUND.get(key);
+    if (!j) { emit("lyricsPicked", { id, error: "ابحث مرة ثانية" }); return; }
+    const o = { id, synced: j.syncedLyrics || "", plain: j.plainLyrics || "", source: "lrclib" };
+    try { localStorage.setItem(LK(id), JSON.stringify(o)); } catch (_) {}
+    emit("lyricsPicked", { id, synced: !!o.synced }); emit("lyrics", o);
+  }
   function saveLyrics(id, text) {
     if (!String(text || "").trim()) { localStorage.removeItem(LK(id)); return; }
     const o = { id, synced: "", plain: "", source: "pasted" }; lyrSet(o, text, "pasted");
@@ -602,7 +624,7 @@ registerProcessor("nagham-pitch", P);`;
     paste: () => (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText().catch(() => "") : ""),
     setSetting: (k, v) => { settings[k] = v === "true" ? true : v === "false" ? false : v; saveSettings(); },
     setVolume: (v) => { const m = +v < 0.01; au.muted = m; const vd = document.getElementById("media"); if (vd) vd.muted = m; },
-    lyrics, saveLyrics,
+    lyrics, saveLyrics, lyricsSearch, lyricsPick,
     load: (k) => localStorage.getItem("nagham." + k),
     save: (k, v) => { try { localStorage.setItem("nagham." + k, v); } catch (_) {} },
     updateEngine: () => {

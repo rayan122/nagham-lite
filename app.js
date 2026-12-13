@@ -414,10 +414,12 @@
 
   // ---------- sheets and overlays ----------
   let sheetOn = false;
-  function openSheet(html) { const s = $("#sheet"); s.innerHTML = `<div class="grab"></div>${html}`; s.onclick = null; s.scrollTop = 0; s.classList.add("on"); $("#scrim").classList.add("on"); sheetOn = true; }
+  let sheetAt = 0;
+  function openSheet(html) { sheetAt = Date.now(); const s = $("#sheet"); s.innerHTML = `<div class="grab"></div>${html}`; s.onclick = null; s.scrollTop = 0; s.classList.add("on"); $("#scrim").classList.add("on"); sheetOn = true; }
   let camStop = null;
   function closeSheet() { if (camStop) camStop(); $("#sheet").classList.remove("on"); $("#scrim").classList.remove("on"); sheetOn = false; const a = document.activeElement; if (a && a.blur) a.blur(); }
-  $("#scrim").addEventListener("click", closeSheet);
+  // the finger that held a long press lifts over the new scrim: that lift is not a tap to close
+  $("#scrim").addEventListener("click", () => { if (Date.now() - sheetAt > 450) closeSheet(); });
   $("#sheet").addEventListener("click", (e) => { if (e.target.closest("[data-x]")) closeSheet(); }, true);
   function pushOv(id) { const el = $("#" + id); if (!S.overlays.includes(id)) S.overlays.push(id); el.classList.add("on"); document.body.classList.add("ovl"); }
   function closeOv() {
@@ -431,6 +433,7 @@
   // ---------- tabs ----------
   function showTab(t) {
     while (S.overlays.length) closeOv();
+    if (t !== "dl" && typeof stopPreview === "function") stopPreview();
     S.tab = t;
     $$(".page").forEach((p) => p.classList.toggle("on", p.id === "p-" + t));
     const i = ["lib", "dl", "set"].indexOf(t);
@@ -841,10 +844,12 @@
   const isPlain = (v) => !v || ["speed", "pitch", "reverb", "bass", "treble", "eightD", "lofi"].every((k) => Math.abs((v[k] ?? PLAIN[k]) - PLAIN[k]) < 0.001);
   const toNative = (v) => ({ speed: v.speed, pitch: v.linked ? 12 * Math.log2(v.speed) : v.pitch, bass: v.bass, treble: v.treble,
     reverb: v.reverb <= 0 ? 0 : v.reverb < 34 ? 1 : v.reverb < 67 ? 2 : 3, lofi: v.lofi > 0, eightD: v.eightD > 0 });
-  let stu = { v: { ...PLAIN }, ab: false, preset: "orig" };
+  // base: the user's own setting this song's sound started from, so it can be updated, renamed or deleted from here
+  let stu = { v: { ...PLAIN }, ab: false, preset: "orig", base: "" };
+  const mineP = (id) => D.presets.find((x) => x.id === id);
   function applySongFx(it) {
     const v = it.kind === "audio" ? D.fx[it.id] : null;
-    stu = { v: { ...PLAIN, ...(v || {}) }, ab: false, preset: v ? (v.preset || "") : "orig" };
+    stu = { v: { ...PLAIN, ...(v || {}) }, ab: false, preset: v ? (v.preset || "") : "orig", base: v && mineP(v.base || v.preset) ? (v.base || v.preset) : "" };
     pushFx();
   }
   function pushFx() {
@@ -880,7 +885,9 @@
     const v = stu.ab ? PLAIN : stu.v;
     $("#sAB").textContent = stu.ab ? "تسمع: الأصلي" : "تسمع: المعدّل"; $("#sAB").classList.toggle("on", stu.ab);
     const all = [...BUILT, ...D.presets.map((p) => ({ ...p, mine: true }))];
-    $("#sPresets").innerHTML = all.map((p) => `<button class="pr${p.mine ? " mine" : ""}${stu.preset === p.id ? " on" : ""}" data-p="${p.id}">${p.mine ? "★ " : ""}${esc(p.name)}</button>`).join("");
+    $("#sPresets").innerHTML = all.map((p) => `<button class="pr${p.mine ? " mine" : ""}${stu.preset === p.id ? " on" : ""}" data-p="${p.id}">${p.mine ? "★ " : ""}${esc(p.name)}</button>`).join("")
+      + `<button class="pr add" id="sSave">${icon("plus")}احفظ كإعداد</button>`;
+    renderMineBar();
     $("#sLink").classList.toggle("on", !!stu.v.linked);
     $("#sRows").innerHTML = ROWS.map(([k, label, a, b, st, z, f]) => {
       let x = k === "pitch" && v.linked ? 12 * Math.log2(v.speed) : v[k];
@@ -896,7 +903,7 @@
     let x = +e.target.value;
     if (k === "speed" && Math.abs(x - 1) < 0.03) x = 1;
     if (k !== "speed" && Math.abs(x) < (k === "pitch" ? 0.25 : 1.5)) x = 0;
-    stu.v[k] = x; stu.ab = false; stu.preset = "";
+    stu.v[k] = x; stu.ab = false; stu.preset = ""; renderMineBar();
     const row = e.target.closest(".slr"), def = ROWS.find((r) => r[0] === k);
     const pc = (y) => ((y - def[2]) / (def[3] - def[2])) * 100, p = pc(x), zp = pc(def[5]);
     $(".mk", row).style.left = p + "%"; $(".fl", row).style.left = Math.min(p, zp) + "%"; $(".fl", row).style.width = Math.abs(p - zp) + "%";
@@ -905,26 +912,112 @@
     clearTimeout(fxT); fxT = setTimeout(() => { saveSongFx(); pushFx(); }, 120);
   });
   let rsT = 0; const renderStudioSoon = () => { clearTimeout(rsT); rsT = setTimeout(renderStudio, 250); };
-  $("#sRows").addEventListener("change", () => { $$("#sPresets button").forEach((b) => b.classList.remove("on")); });
+  $("#sRows").addEventListener("change", () => { $$("#sPresets button.on").forEach((b) => b.classList.remove("on")); });
   function saveSongFx() {
     if (!S.cur || S.cur.kind !== "audio") return;
-    if (isPlain(stu.v)) delete D.fx[S.cur.id]; else D.fx[S.cur.id] = { ...stu.v, preset: stu.preset };
+    if (isPlain(stu.v)) delete D.fx[S.cur.id]; else D.fx[S.cur.id] = { ...stu.v, preset: stu.preset, base: stu.base };
     saveData();
   }
+  const KEYS = ["speed", "pitch", "reverb", "bass", "treble", "eightD", "lofi"];
+  const sameFx = (a, b) => KEYS.every((k) => Math.abs((a[k] ?? PLAIN[k]) - (b[k] ?? PLAIN[k])) < 0.001) && !!a.linked === !!b.linked;
+  // a short read of what a setting does, like "0.89× · صدى 40% · جهير +3"
+  function fxSummary(v) {
+    const o = [];
+    if (Math.abs(v.speed - 1) > 0.001) o.push(AR(v.speed.toFixed(2).replace(".", "٫")) + "×");
+    if (!v.linked && Math.abs(v.pitch) > 0.05) o.push("طبقة " + (v.pitch > 0 ? "+" : "") + AR(v.pitch.toFixed(1).replace(".", "٫")));
+    if (v.reverb) o.push("صدى " + AR(Math.round(v.reverb)) + "٪");
+    if (v.bass) o.push("جهير " + (v.bass > 0 ? "+" : "") + AR(Math.round(v.bass)));
+    if (v.treble) o.push("حدة " + (v.treble > 0 ? "+" : "") + AR(Math.round(v.treble)));
+    if (v.eightD) o.push("8D " + AR(Math.round(v.eightD)) + "٪");
+    if (v.lofi) o.push("لو-فاي " + AR(Math.round(v.lofi)) + "٪");
+    return o.join(" · ") || "بدون تعديل";
+  }
+  // the bar under the settings: shows while the sound comes from one of his own settings
+  function renderMineBar() {
+    const bar = $("#sMine"), p = mineP(stu.base);
+    if (!p) { bar.hidden = true; bar.innerHTML = ""; return; }
+    const changed = !sameFx(stu.v, p.v);
+    bar.hidden = false;
+    bar.innerHTML = `<div class="mh"><b>★ ${esc(p.name)}</b><span>${changed ? "عدّلت عليه، والتعديل ما انحفظ فيه" : fxSummary(p.v)}</span></div>
+      <div class="ma">${changed ? `<button class="pr g" data-m="update">${icon("check")}احفظ التعديل</button>` : ""}<button class="pr" data-m="rename">${icon("pen")}غيّر الاسم</button><button class="pr d" data-m="del">${icon("trash")}احذف</button><button class="pr ic2" data-m="more" aria-label="خيارات أكثر">${icon("more")}</button></div>`;
+  }
+  function usePreset(p) {
+    stu = { v: { ...PLAIN, ...p.v }, ab: false, preset: p.id, base: mineP(p.id) ? p.id : "" };
+    saveSongFx(); pushFx(); renderStudio(); buzz();
+  }
+  function namePreset(title, value, done) {
+    openSheet(`<h3>${title}</h3><input class="field" id="psName" maxlength="24" placeholder="اكتب اسم الإعداد" value="${esc(value || "")}"><button class="solid pr" id="psOk">احفظ</button><button class="soft pr" data-x>إلغاء</button>`);
+    setTimeout(() => { const f = $("#psName"); if (f) { f.focus(); f.select(); } }, 300);
+    const go = () => { const n = $("#psName").value.trim(); if (!n) { toast("اكتب اسم للإعداد"); return; } closeSheet(); done(n); };
+    $("#psOk").onclick = go; $("#psName").onkeydown = (e) => { if (e.key === "Enter") go(); };
+  }
+  function presetAct(id, a) {
+    const p = mineP(id); if (!p) return;
+    if (a === "apply") usePreset(p);
+    else if (a === "update") {
+      p.v = { ...stu.v }; stu.preset = p.id; stu.base = p.id;
+      // songs that were set to this setting follow the new version
+      for (const k in D.fx) if (D.fx[k].preset === p.id) D.fx[k] = { ...p.v, preset: p.id, base: p.id };
+      saveSongFx(); saveData(); renderStudio(); toast(`انحفظ التعديل في «${p.name}»`);
+    } else if (a === "rename") namePreset("غيّر اسم الإعداد", p.name, (n) => { p.name = n; saveData(); renderStudio(); updateFxBadge(); toast(`صار اسمه «${n}»`); });
+    else if (a === "copy") {
+      const c = { id: "u" + Date.now().toString(36), name: (p.name + " ٢").slice(0, 24), v: { ...p.v } };
+      D.presets.splice(D.presets.indexOf(p) + 1, 0, c); saveData(); renderStudio(); toast(`انضافت نسخة «${c.name}»`);
+    } else if (a === "first") { D.presets.splice(D.presets.indexOf(p), 1); D.presets.unshift(p); saveData(); renderStudio(); }
+    else if (a === "del") {
+      openSheet(`<h3>تحذف «${esc(p.name)}»؟</h3><p>الأغاني اللي عليها هالإعداد تبقى بنفس صوتها، بس الإعداد يختفي من القائمة.</p><button class="solid pr danger" id="psDel">احذف</button><button class="soft pr" data-x>إلغاء</button>`);
+      $("#psDel").onclick = () => {
+        D.presets.splice(D.presets.indexOf(p), 1);
+        for (const k in D.fx) { if (D.fx[k].preset === id) D.fx[k].preset = ""; if (D.fx[k].base === id) D.fx[k].base = ""; }
+        if (stu.preset === id) stu.preset = ""; if (stu.base === id) stu.base = "";
+        saveSongFx(); closeSheet(); renderStudio(); updateFxBadge(); toast(`انحذف «${p.name}»`);
+      };
+    } else if (a === "more") presetSheet(id);
+  }
+  // long press on a setting: everything you can do with it
+  function presetSheet(id) {
+    const mine = mineP(id), p = mine || BUILT.find((x) => x.id === id); if (!p) return;
+    const changed = mine && stu.base === id && !sameFx(stu.v, mine.v);
+    openSheet(`<div class="pshead"><b>${mine ? "★ " : ""}${esc(p.name)}</b><span>${fxSummary({ ...PLAIN, ...p.v })}</span></div>
+      <button class="opt" data-pa="apply">${icon("play")}<span class="flex">طبّقه على الأغنية</span></button>
+      ${mine ? `${changed ? `<button class="opt" data-pa="update">${icon("check")}<span class="flex">احفظ تعديلك الحالي فيه</span></button>` : ""}
+      <button class="opt" data-pa="rename">${icon("pen")}<span class="flex">غيّر الاسم</span></button>
+      <button class="opt" data-pa="copy">${icon("plus")}<span class="flex">سوّ نسخة منه</span></button>
+      ${D.presets[0] !== mine ? `<button class="opt" data-pa="first">${icon("fire")}<span class="flex">قدّمه أول إعداداتك</span></button>` : ""}
+      <button class="opt danger" data-pa="del">${icon("trash")}<span class="flex">احذف الإعداد</span></button>`
+      : `<button class="opt" data-pa="mine">${icon("plus")}<span class="flex">احفظ نسخة منه في إعداداتك</span></button>`}`);
+    $("#sheet").onclick = (e) => {
+      const b = e.target.closest("[data-pa]"); if (!b) return;
+      const a = b.dataset.pa;
+      if (a === "mine") { closeSheet(); namePreset("احفظ نسخة منه", p.name, (n) => { const c = { id: "u" + Date.now().toString(36), name: n, v: { ...PLAIN, ...p.v } }; D.presets.push(c); saveData(); renderStudio(); toast(`انحفظ «${n}»`); }); return; }
+      if (a === "apply" && !mine) { closeSheet(); usePreset(p); return; }
+      if (a !== "rename" && a !== "del") closeSheet();
+      presetAct(id, a);
+    };
+  }
+  let pTimer = 0, pLong = false, pAt = null;
+  $("#sPresets").addEventListener("pointerdown", (e) => {
+    const b = e.target.closest("[data-p]"); if (!b || e.button > 0) return;
+    pLong = false; pAt = { x: e.clientX, y: e.clientY };
+    clearTimeout(pTimer); pTimer = setTimeout(() => { pLong = true; buzz(); presetSheet(b.dataset.p); }, 480);
+  });
+  const pCancel = (e) => { if (!pAt) return; if (e.type === "pointermove" && Math.hypot(e.clientX - pAt.x, e.clientY - pAt.y) < 10) return; clearTimeout(pTimer); pAt = null; };
+  ["pointermove", "pointerup", "pointercancel"].forEach((t) => $("#sPresets").addEventListener(t, pCancel, { passive: true }));
+  $("#sPresets").addEventListener("contextmenu", (e) => { const b = e.target.closest("[data-p]"); if (!b) return; e.preventDefault(); if (!pLong) { clearTimeout(pTimer); pLong = true; presetSheet(b.dataset.p); } });
   $("#sPresets").addEventListener("click", (e) => {
+    if (pLong) { pLong = false; return; }
+    if (e.target.closest("#sSave")) { saveNew(); return; }
     const b = e.target.closest("[data-p]"); if (!b) return;
     const p = [...BUILT, ...D.presets].find((x) => x.id === b.dataset.p); if (!p) return;
-    stu = { v: { ...PLAIN, ...p.v }, ab: false, preset: p.id };
-    saveSongFx(); pushFx(); renderStudio(); buzz();
+    usePreset(p);
   });
+  $("#sMine").addEventListener("click", (e) => { const b = e.target.closest("[data-m]"); if (b && stu.base) presetAct(stu.base, b.dataset.m); });
   $("#sAB").addEventListener("click", () => { stu.ab = !stu.ab; pushFx(); renderStudio(); });
   $("#sLink").addEventListener("click", () => { stu.v.linked = !stu.v.linked; if (!stu.v.linked) stu.v.pitch = 0; saveSongFx(); pushFx(); renderStudio(); });
-  $("#sSave").addEventListener("click", () => {
+  function saveNew() {
     if (isPlain(stu.v)) { toast("عدّل شي أول، بعدين احفظه"); return; }
-    openSheet(`<h3>احفظ الإعداد</h3><p>يطلع لك بين الإعدادات وتقدر تطبقه على أي أغنية بضغطة.</p><input class="field" id="psName" maxlength="24" placeholder="مثل سهرة رايان"><button class="solid pr" id="psOk">احفظ</button>`);
-    setTimeout(() => { const f = $("#psName"); f && f.focus(); }, 300);
-    $("#psOk").onclick = () => { const n = $("#psName").value.trim(); if (!n) return; const p = { id: "u" + Date.now().toString(36), name: n, v: { ...stu.v } }; D.presets.push(p); stu.preset = p.id; saveSongFx(); saveData(); closeSheet(); renderStudio(); toast(`انحفظ «${n}»`); };
-  });
+    namePreset("احفظ الإعداد", "", (n) => { const p = { id: "u" + Date.now().toString(36), name: n, v: { ...stu.v } }; D.presets.push(p); stu.preset = p.id; stu.base = p.id; saveSongFx(); saveData(); renderStudio(); toast(`انحفظ «${n}»`); });
+  }
   $("#sExport").addEventListener("click", () => {
     if (!S.cur || isPlain(stu.v)) { toast("عدّل شي أول، بعدين صدّر"); return; }
     if (!has("exportFx")) { toast("التصدير يشتغل في نسخة الجوال والكمبيوتر"); return; }
@@ -976,7 +1069,10 @@
     if (d.synced) {
       LY = { id: d.id, lines: parseLrc(d.synced) }; lyrIdx = -2;
       $("#lbody").classList.remove("free");
-      box.innerHTML = LY.lines.map((l, i) => l.dots ? `<div class="ln dots" data-li="${i}"><i></i><i></i><i></i></div>`
+      // the dots between verses follow the song's language, so an English song fills them left to right
+      const ltr = LY.lines.filter((l) => l.text && lineDir(l.text) === "ltr").length, rtl = LY.lines.filter((l) => l.text && lineDir(l.text) === "rtl").length;
+      const songDir = ltr > rtl ? "ltr" : "rtl";
+      box.innerHTML = LY.lines.map((l, i) => l.dots ? `<div class="ln dots" data-li="${i}" dir="${songDir}"><i></i><i></i><i></i></div>`
         : `<button class="ln" data-li="${i}" dir="${lineDir(l.text)}">${l.text.split(/\s+/).map((w) => `<span class="w">${esc(w)}</span>`).join(" ")}</button>`).join("");
       tickLyrics(true);
     } else if (d.plain) {
@@ -986,9 +1082,54 @@
     } else {
       LY = { id: d.id, none: true };
       $("#lbody").classList.add("free"); box.style.transform = "";
-      box.innerHTML = `<div class="empty" style="color:#F4EFE6B3"><b>ما لقيت كلمات لهذي الأغنية</b>تقدر تلصقها بنفسك، وإذا فيها توقيت [00:12.00] تمشي مع الصوت.<br><button class="solid pr" id="lPaste" style="margin-top:16px">الصق الكلمات</button></div>`;
+      const can = has("lyricsSearch");
+      box.innerHTML = `<div class="empty lnone"><b>ما لقيت كلمات لهذي الأغنية تلقائيًا</b>${can ? "دوّر عليها بنفسك واختر الصحيحة، وأحملها وأطبقها على الأغنية." : "تقدر تلصقها بنفسك، وإذا فيها توقيت [00:12.00] تمشي مع الصوت."}
+        ${can ? `<button class="solid pr" id="lFind2">${icon("search")}دوّر على الكلمات وحمّلها</button>` : ""}<button class="${can ? "soft" : "solid"} pr" id="lPaste">${icon("paste")}الصق الكلمات بنفسك</button></div>`;
       $("#lPaste").onclick = pasteLyrics;
+      if (can) $("#lFind2").onclick = () => findLyrics();
     }
+  }
+  // search LRCLIB by any words he types, list what comes back, and the one he taps becomes this song's words
+  let LF = null;
+  const cleanQ = (it) => {
+    const a = String(it.artist || "").replace(/\s*-\s*topic$/i, "").replace(/vevo$/i, "").trim();
+    const t = String(it.title || "").replace(/\s*[([](official|lyric|lyrics|audio|video|music video|hd|hq|4k|visualizer|كليب|فيديو|حصري)[^)\]]*[)\]]/gi, "").trim();
+    return (a && !t.includes(a) ? a + " " : "") + t;
+  };
+  function findLyrics(q) {
+    const it = S.cur; if (!it || !has("lyricsSearch")) return;
+    q = q == null ? cleanQ(it) : q;
+    LF = { id: it.id, q, loading: true };
+    openSheet(`<h3>حمّل الكلمات</h3><form id="lfF" class="lfF"><input class="field" id="lfQ" value="${esc(q)}" placeholder="اسم الأغنية واسم الفنان" enterkeyhint="search"><button class="pr" aria-label="ابحث">${icon("search")}</button></form><div id="lfR"></div>`);
+    $("#lfF").onsubmit = (e) => { e.preventDefault(); const v = $("#lfQ").value.trim(); if (!v) return; $("#lfQ").blur(); LF = { id: it.id, q: v, loading: true }; renderFound(); N.lyricsSearch(it.id, v); };
+    $("#sheet").onclick = (e) => {
+      const b = e.target.closest("[data-lf]"); if (!b || !LF || !LF.items) return;
+      const r = LF.items[+b.dataset.lf]; if (!r) return;
+      b.classList.add("busy"); N.lyricsPick(LF.id, r.key);
+    };
+    renderFound(); N.lyricsSearch(it.id, q);
+  }
+  function renderFound() {
+    const el = $("#lfR"); if (!el || !LF) return;
+    if (LF.loading) { el.innerHTML = `<div class="wait"><i></i>أدوّر على الكلمات…</div>`; return; }
+    if (LF.error) { el.innerHTML = `<div class="bad">${esc(LF.error)}</div>`; return; }
+    const its = LF.items || [];
+    if (!its.length) { el.innerHTML = `<div class="bad">ما لقيت شي. جرّب اسم الأغنية لحاله، أو اكتبه بالإنجليزي</div>`; return; }
+    const d = S.cur && S.cur.duration;
+    el.innerHTML = its.map((r, i) => {
+      const near = d && r.duration && Math.abs(r.duration - d) <= 3;
+      return `<button class="lfr pr" data-lf="${i}"><span class="tx"><b class="t">${esc(r.title)}</b><span class="t">${esc(r.artist)}${r.duration ? ` · ${AR(fmt(r.duration))}` : ""}${near ? ` · <em>نفس مدة أغنيتك</em>` : ""}</span>${r.first ? `<i class="t" dir="${lineDir(r.first)}">${esc(r.first)}</i>` : ""}</span><span class="bd${r.synced ? " on" : ""}">${r.synced ? "تمشي مع الأغنية" : "كلمات بس"}</span></button>`;
+    }).join("");
+  }
+  function onLyricsFound(d) {
+    if (!LF || d.id !== LF.id || d.q !== LF.q) return;
+    LF = { ...LF, loading: false, items: d.items || [], error: d.error || "" };
+    renderFound();
+  }
+  function onLyricsPicked(d) {
+    if (!LF || d.id !== LF.id) return;
+    if (d.error) { toast(d.error); $$(".lfr.busy").forEach((b) => b.classList.remove("busy")); return; }
+    closeSheet(); LF = null; toast(d.synced ? "نزلت الكلمات، وتمشي مع الأغنية" : "نزلت الكلمات");
   }
   function pasteLyrics() {
     openSheet(`<h3>الصق الكلمات</h3><textarea class="field" id="lyTx" placeholder="الصق كلمات الأغنية هنا"></textarea><button class="solid pr" id="lyOk">احفظ</button>`);
@@ -997,6 +1138,7 @@
   $("#llist").addEventListener("click", (e) => { const b = e.target.closest("[data-li]"); if (!b || !LY || !LY.lines) return; seekTo(Math.max(0, LY.lines[+b.dataset.li].t - D.prefs.lOff)); });
   $("#lMinus").addEventListener("click", () => { D.prefs.lOff = +(D.prefs.lOff - 0.5).toFixed(1); saveData(); toast(`توقيت الكلمات ${D.prefs.lOff > 0 ? "+" : ""}${D.prefs.lOff} ث`, 1500); tickLyrics(true); });
   $("#lPlus").addEventListener("click", () => { D.prefs.lOff = +(D.prefs.lOff + 0.5).toFixed(1); saveData(); toast(`توقيت الكلمات ${D.prefs.lOff > 0 ? "+" : ""}${D.prefs.lOff} ث`, 1500); tickLyrics(true); });
+  $("#lFind").addEventListener("click", () => { if (has("lyricsSearch")) findLyrics(); else pasteLyrics(); });
   $("#lSize").addEventListener("click", () => { const z = [24, 28, 34]; D.prefs.lSize = z[(z.indexOf(D.prefs.lSize) + 1) % z.length] || 28; saveData(); document.documentElement.style.setProperty("--lsz", D.prefs.lSize + "px"); tickLyrics(true); });
   function tickLyrics(force) {
     const d = dur(); $("#lpb").style.width = (d ? Math.min(1, pos() / d) * 100 : 0) + "%";
@@ -1034,6 +1176,7 @@
     $$("#kseg button").forEach((b) => { const on = b.dataset.k === k; b.classList.toggle("on", on); b.setAttribute("aria-checked", on); });
     $("#kseg .k").style.right = k === "video" ? "calc(4px + (100% - 8px) / 2)" : "4px";
     if (pane && pane.type === "q") renderQ();
+    if (pane && pane.type === "s" && pane.kind !== k && has("searchKind")) runSearch(pane.q);
   }
   $("#kseg").addEventListener("click", (e) => { const b = e.target.closest("[data-k]"); if (b) setKind(b.dataset.k); });
   const goLabel = () => { $("#goBtn").textContent = isUrl($("#url").value.trim()) ? "اعرض الجودات" : "ابحث"; };
@@ -1048,10 +1191,39 @@
     $("#url").blur();
     if (isUrl(v)) openFormats(v);
     else if (N.ios && !has("search")) openFormats("ytsearch1:" + v, { title: v, artist: "أول نتيجة في يوتيوب" });
-    else if (has("search")) { pane = { type: "s", q: v, loading: true, shown: 6 }; renderPane(); N.search(v); }
+    else if (has("search") || has("searchKind")) runSearch(v);
     else toast("الصق رابط يبدأ بـ http أو https");
   });
+  // songs mode lists songs, video mode lists videos
+  function runSearch(v) {
+    stopPreview();
+    pane = { type: "s", q: v, kind, loading: true, shown: 6 }; renderPane();
+    if (has("searchKind")) N.searchKind(v, kind); else N.search(v);
+  }
+  // a 30-second taste of a result before downloading it
+  var PV = null;
+  function stopPreview() { if (PV) { PV = null; if (has("previewStop")) N.previewStop(); paintPreview(); } }
+  function paintPreview() {
+    $$("#dlPane [data-pv]").forEach((b) => {
+      const r = b.closest(".rs"), on = PV && PV.url === b.dataset.pv;
+      const st = on ? PV.state : "";
+      r.classList.toggle("pvon", !!on);
+      b.className = "pv pr" + (st ? " " + st : "");
+      b.setAttribute("aria-label", st === "playing" ? "وقّف المقطع" : "اسمع ٣٠ ثانية");
+      b.innerHTML = st === "loading" ? "<i></i>" : icon(st === "playing" ? "pause" : "play");
+      const bar = r.querySelector(".pvbar");
+      if (bar) bar.remove();
+      if (on && st === "playing") { const x = document.createElement("span"); x.className = "pvbar"; x.innerHTML = "<i></i>"; r.appendChild(x); }
+    });
+  }
+  function onPreview(d) {
+    if (!PV || d.url !== PV.url) return;
+    if (d.state === "ended") { PV = null; paintPreview(); return; }
+    if (d.state === "error") { PV = null; paintPreview(); toast(d.error || "ما قدرت أشغّل المقطع"); return; }
+    PV.state = d.state; paintPreview();
+  }
   function openFormats(url, item) {
+    stopPreview();
     if (!has("formats")) { begin(url, { mode: kind === "video" ? "video" : "best", fmt: "", height: 0 }); return; }
     pane = { type: "q", url, item: item || null, back: pane && pane.type === "s" ? pane : null, loading: true, pick: 0 };
     renderPane(); N.formats(url);
@@ -1064,12 +1236,14 @@
     if (!pane) { el.className = ""; el.innerHTML = ""; return; }
     el.className = "dpane";
     if (pane.type === "s") {
-      const its = pane.items || [];
+      const its = pane.items || [], vid = pane.kind === "video", canPv = has("preview");
       if (!pane.loading && !pane.error && its.length) el.className = "dpane rsl";
-      el.innerHTML = `<div class="ph"><b>${pane.loading ? "" : pane.error ? "" : `نتايج «${esc(pane.q)}»`}</b>${closeBtn}</div>` + (pane.loading ? wait("أبحث في يوتيوب…") : pane.error ? `<div class="bad">${esc(pane.error)}</div>`
+      el.innerHTML = `<div class="ph"><b>${pane.loading ? "" : pane.error ? "" : `${has("searchKind") ? (vid ? "فيديوهات" : "أغاني") : "نتايج"} «${esc(pane.q)}»`}</b>${closeBtn}</div>` + (pane.loading ? wait(vid ? "أدوّر على فيديوهات في يوتيوب…" : "أدوّر على أغاني في يوتيوب…") : pane.error ? `<div class="bad">${esc(pane.error)}</div>`
         : !its.length ? `<div class="bad">ما لقيت شي بهالاسم. جرّب كلمات ثانية</div>`
-        : its.slice(0, pane.shown).map((r, i) => `<button class="rs pr" data-ri="${i}"><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}">${r.duration ? `<i>${AR(fmt(r.duration))}</i>` : ""}</span><span class="tx"><b>${esc(r.title)}</b><span>${esc(r.artist || "")}</span></span><span class="chev">‹</span></button>`).join("")
-          + (its.length > pane.shown ? `<button class="more pr" data-pmore>نتايج أكثر</button>` : ""));
+        : its.slice(0, pane.shown).map((r, i) => `<div class="rs pr${vid ? " v" : ""}" data-ri="${i}" role="button" tabindex="0"><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}">${r.duration ? `<i>${AR(fmt(r.duration))}</i>` : ""}</span><span class="tx"><b>${esc(r.title)}</b><span>${esc(r.artist || "")}</span></span>${canPv ? `<button class="pv pr" data-pv="${esc(r.url)}" data-pd="${r.duration || 0}" aria-label="اسمع ٣٠ ثانية">${icon("play")}</button>` : `<span class="chev">‹</span>`}</div>`).join("")
+          + (its.length > pane.shown ? `<button class="more pr" data-pmore>نتايج أكثر</button>` : "")
+          + (canPv && its.length ? `<div class="pvnote">${icon("play")}اضغط على التشغيل تسمع ٣٠ ثانية قبل التحميل</div>` : ""));
+      paintPreview();
       return;
     }
     renderQ();
@@ -1100,17 +1274,24 @@
   }
   $("#dlPane").addEventListener("click", (e) => {
     const t = e.target;
-    if (t.closest("[data-pclose]")) { pane = null; renderPane(); return; }
+    if (t.closest("[data-pclose]")) { stopPreview(); pane = null; renderPane(); return; }
+    const pv = t.closest("[data-pv]");
+    if (pv) {
+      if (PV && PV.url === pv.dataset.pv) { stopPreview(); return; }
+      PV = { url: pv.dataset.pv, state: "loading" }; paintPreview(); N.preview(pv.dataset.pv, +pv.dataset.pd || 0); return;
+    }
     if (t.closest("[data-pmore]")) { pane.shown += 6; renderPane(); return; }
     if (t.closest("[data-pback]")) { pane = pane.back; renderPane(); return; }
+    if (t.closest("[data-pmore]")) return;
     const r = t.closest("[data-ri]"); if (r) { const it = pane.items[+r.dataset.ri]; openFormats(it.url, it); return; }
     const q = t.closest("[data-qi]"); if (q) { pane.pick = +q.dataset.qi; renderQ(); return; }
     if (t.closest("[data-qgo]")) { const o = qOptions()[pane.pick]; begin(pane.url, o, (pane.f && pane.f.title) || (pane.item && pane.item.title)); }
   });
-  function onSearch(d) { if (!pane || pane.type !== "s" || d.q !== pane.q) return; pane.loading = false; pane.error = d.error || null; pane.items = d.items || []; renderPane(); }
+  function onSearch(d) { if (!pane || pane.type !== "s" || d.q !== pane.q || (d.kind && d.kind !== pane.kind)) return; pane.loading = false; pane.error = d.error || null; pane.items = d.items || []; renderPane(); }
   function onFormats(d) { if (!pane || pane.type !== "q" || d.url !== pane.url) return; pane.loading = false; pane.f = d; renderQ(); }
   function begin(url, o, title) {
     if (S.settings.askEach && has("pickSaveFolder") && (has("downloadWith") || has("downloadTo"))) { pending = { url, o, title }; N.pickSaveFolder("once"); return; }
+    stopPreview();
     startDownload({ url, o, title });
   }
   function startDownload(p, dir) {
@@ -1290,7 +1471,10 @@
       else if (name === "shared") { toast("بدأ تحميل الرابط اللي شاركته"); showTab("dl"); }
       else if (name === "resume") { if (data.storage) { S.folders = data.storage; if (S.tab === "set") renderSettings(); } readPlayer(); loadJobs(); }
       else if (name === "lyrics") showLyrics(data);
+      else if (name === "lyricsFound") onLyricsFound(data);
+      else if (name === "lyricsPicked") onLyricsPicked(data);
       else if (name === "search") onSearch(data);
+      else if (name === "preview") onPreview(data);
       else if (name === "pc") onPc(data);
       else if (name === "formats") onFormats(data);
       else if (name === "folder") {
