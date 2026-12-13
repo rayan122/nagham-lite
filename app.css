@@ -553,16 +553,23 @@ body.desk .qo .tx b{padding-left:64px}
 body.desk .toast{left:calc((100% - var(--sw)) / 2 - 230px);right:auto;width:460px;bottom:calc(var(--bh) + 20px)}
 
 /* lyrics: none found, and the search sheet */
-.lnone{color:#F4EFE6B3;text-align:center;padding:40px 8px}
-.lnone b{display:block;color:var(--tx);font-size:18px;margin-bottom:8px}
-.lnone .solid,.lnone .soft{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:14px}
-.lnone .soft{margin-top:8px;background:#FFFFFF1F}
-.lnone svg{width:20px;height:20px}
+.lnone{display:flex;flex-direction:column;align-items:center;text-align:center;padding:40px 16px}
+.lnone .lic{width:52px;height:52px;border-radius:16px;display:grid;place-items:center;background:#FFFFFF14;color:var(--gold);margin-bottom:14px}
+.lnone .lic svg{width:24px;height:24px}
+.lnone b{color:var(--tx);font-size:17px;line-height:26px}
+.lnone .ls{color:#F4EFE6A6;font-size:13px;line-height:21px;margin-top:4px;max-width:280px}
+.lwait{margin-top:18px}
+.lwait i{display:block;width:22px;height:22px;border-radius:50%;border:2px solid #E3B65E40;border-top-color:var(--gold);animation:spin 800ms linear infinite}
+.lbtns{display:flex;gap:8px;margin-top:18px;flex-wrap:wrap;justify-content:center}
+.lb{height:38px;padding:0 16px;border-radius:19px;display:inline-flex;align-items:center;gap:7px;background:#FFFFFF1F;color:var(--tx);font:600 13px var(--f);transition:transform 150ms}
+.lb:active{transform:scale(.96)}
+.lb svg{width:15px;height:15px}
+.lb.g{background:var(--gold);color:var(--ink)}
 .lctl #lFind{width:36px;padding:0;display:flex;align-items:center;justify-content:center}
 .lctl #lFind svg{width:17px;height:17px}
 .lfF{display:flex;gap:8px;align-items:center}
 .lfF .field{flex:1}
-.lfF button{width:50px;height:50px;border-radius:14px;background:var(--gold);color:var(--ink);display:flex;align-items:center;justify-content:center;flex:none}
+.lfF button{width:44px;height:44px;border-radius:22px;background:var(--gold);color:var(--ink);display:flex;align-items:center;justify-content:center;flex:none}
 .lfF svg{width:22px;height:22px}
 #lfR{margin-top:8px;min-height:120px}
 .lfr{width:100%;display:flex;align-items:center;gap:10px;padding:12px 2px;border-bottom:1px solid #FFFFFF12;text-align:right}

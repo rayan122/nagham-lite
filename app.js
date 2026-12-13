@@ -1083,23 +1083,32 @@
       LY = { id: d.id, none: true };
       $("#lbody").classList.add("free"); box.style.transform = "";
       const can = has("lyricsSearch");
-      box.innerHTML = `<div class="empty lnone"><b>ما لقيت كلمات لهذي الأغنية تلقائيًا</b>${can ? "دوّر عليها بنفسك واختر الصحيحة، وأحملها وأطبقها على الأغنية." : "تقدر تلصقها بنفسك، وإذا فيها توقيت [00:12.00] تمشي مع الصوت."}
-        ${can ? `<button class="solid pr" id="lFind2">${icon("search")}دوّر على الكلمات وحمّلها</button>` : ""}<button class="${can ? "soft" : "solid"} pr" id="lPaste">${icon("paste")}الصق الكلمات بنفسك</button></div>`;
+      // first time for this song: look for the words by itself, and only hand him the search list if it can't settle on one
+      if (can && !AUTO.has(d.id)) {
+        AUTO.add(d.id);
+        box.innerHTML = `<div class="empty lnone"><span class="lic">${icon("lyrics")}</span><b>أدوّر على الكلمات…</b><span class="ls">لحظات وتطلع لك</span><div class="lwait"><i></i></div></div>`;
+        LF = { id: d.id, q: cleanQ(S.cur), loading: true, auto: true };
+        N.lyricsSearch(d.id, LF.q);
+        return;
+      }
+      box.innerHTML = `<div class="empty lnone"><span class="lic">${icon("lyrics")}</span><b>ما لقيت كلمات لهذي الأغنية</b><span class="ls">${can ? "دوّر عليها واختر الصحيحة، وتنطبق على الأغنية على طول" : "تقدر تلصقها بنفسك، وإذا فيها توقيت تمشي مع الصوت"}</span>
+        <div class="lbtns">${can ? `<button class="lb g pr" id="lFind2">${icon("search")}حمّل الكلمات</button>` : ""}<button class="lb${can ? "" : " g"} pr" id="lPaste">${icon("paste")}${can ? "الصقها بنفسك" : "الصق الكلمات"}</button></div></div>`;
       $("#lPaste").onclick = pasteLyrics;
       if (can) $("#lFind2").onclick = () => findLyrics();
     }
   }
   // search LRCLIB by any words he types, list what comes back, and the one he taps becomes this song's words
   let LF = null;
+  const AUTO = new Set();
   const cleanQ = (it) => {
     const a = String(it.artist || "").replace(/\s*-\s*topic$/i, "").replace(/vevo$/i, "").trim();
     const t = String(it.title || "").replace(/\s*[([](official|lyric|lyrics|audio|video|music video|hd|hq|4k|visualizer|كليب|فيديو|حصري)[^)\]]*[)\]]/gi, "").trim();
     return (a && !t.includes(a) ? a + " " : "") + t;
   };
-  function findLyrics(q) {
+  function findLyrics(q, have) {
     const it = S.cur; if (!it || !has("lyricsSearch")) return;
     q = q == null ? cleanQ(it) : q;
-    LF = { id: it.id, q, loading: true };
+    LF = have || { id: it.id, q, loading: true };
     openSheet(`<h3>حمّل الكلمات</h3><form id="lfF" class="lfF"><input class="field" id="lfQ" value="${esc(q)}" placeholder="اسم الأغنية واسم الفنان" enterkeyhint="search"><button class="pr" aria-label="ابحث">${icon("search")}</button></form><div id="lfR"></div>`);
     $("#lfF").onsubmit = (e) => { e.preventDefault(); const v = $("#lfQ").value.trim(); if (!v) return; $("#lfQ").blur(); LF = { id: it.id, q: v, loading: true }; renderFound(); N.lyricsSearch(it.id, v); };
     $("#sheet").onclick = (e) => {
@@ -1107,14 +1116,16 @@
       const r = LF.items[+b.dataset.lf]; if (!r) return;
       b.classList.add("busy"); N.lyricsPick(LF.id, r.key);
     };
-    renderFound(); N.lyricsSearch(it.id, q);
+    renderFound();
+    if (!have) N.lyricsSearch(it.id, q);
+    else if (!(have.items || []).length) setTimeout(() => { const f = $("#lfQ"); if (f) { f.focus(); f.select(); } }, 350);
   }
   function renderFound() {
     const el = $("#lfR"); if (!el || !LF) return;
     if (LF.loading) { el.innerHTML = `<div class="wait"><i></i>أدوّر على الكلمات…</div>`; return; }
     if (LF.error) { el.innerHTML = `<div class="bad">${esc(LF.error)}</div>`; return; }
     const its = LF.items || [];
-    if (!its.length) { el.innerHTML = `<div class="bad">ما لقيت شي. جرّب اسم الأغنية لحاله، أو اكتبه بالإنجليزي</div>`; return; }
+    if (!its.length) { el.innerHTML = `<div class="bad">${LF.fromAuto ? "دوّرت وما لقيت شي بهالاسم. عدّل الاسم أو اكتبه بالإنجليزي وابحث" : "ما لقيت شي. جرّب اسم الأغنية لحاله، أو اكتبه بالإنجليزي"}</div>`; return; }
     const d = S.cur && S.cur.duration;
     el.innerHTML = its.map((r, i) => {
       const near = d && r.duration && Math.abs(r.duration - d) <= 3;
@@ -1124,10 +1135,27 @@
   function onLyricsFound(d) {
     if (!LF || d.id !== LF.id || d.q !== LF.q) return;
     LF = { ...LF, loading: false, items: d.items || [], error: d.error || "" };
+    if (LF.auto) { autoSettle(); return; }
     renderFound();
+  }
+  // a match he'd pick himself: same length as his song (within 3 seconds), timed words first
+  function autoSettle() {
+    const its = LF.items || [], dur = S.cur && S.cur.duration;
+    const near = dur ? its.filter((r) => r.duration && Math.abs(r.duration - dur) <= 3) : [];
+    const best = near.find((r) => r.synced) || near[0];
+    if (best && !LF.error) { N.lyricsPick(LF.id, best.key); return; }
+    const id = LF.id, have = { ...LF, auto: false, fromAuto: true };
+    LF = null;
+    if (S.cur && S.cur.id === id) showLyrics({ id });
+    if (lyrOn && S.cur && S.cur.id === id && !sheetOn) findLyrics(have.q, have);
   }
   function onLyricsPicked(d) {
     if (!LF || d.id !== LF.id) return;
+    if (LF.auto) {
+      const have = { ...LF, auto: false, fromAuto: true }; LF = null;
+      if (d.error) { if (S.cur && S.cur.id === d.id) { showLyrics({ id: d.id }); if (lyrOn && !sheetOn) findLyrics(have.q, have); } return; }
+      toast(d.synced ? "لقيت الكلمات ونزّلتها، وتمشي مع الأغنية" : "لقيت الكلمات ونزّلتها"); return;
+    }
     if (d.error) { toast(d.error); $$(".lfr.busy").forEach((b) => b.classList.remove("busy")); return; }
     closeSheet(); LF = null; toast(d.synced ? "نزلت الكلمات، وتمشي مع الأغنية" : "نزلت الكلمات");
   }
