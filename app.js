@@ -1793,7 +1793,7 @@
   }
   function deskSetup() {
     const wide = () => innerWidth >= 900 || (N.ios && innerWidth >= 740 && navigator.maxTouchPoints > 1);
-    const want = /[?&]desk=1/.test(location.search) || ((N.ios || N.tablet) && wide());
+    const want = /[?&]desk=1/.test(location.search) || ((N.ios || N.tablet || N.win) && wide());
     if (!want) return;
     DESK = true;
     document.body.classList.add("desk");

@@ -599,6 +599,8 @@ body.desk .toast{left:calc((100% - var(--sw)) / 2 - 230px);right:auto;width:460p
 #lfR .wait i{width:16px;height:16px;border-radius:8px;border:2px solid var(--s3);border-top-color:var(--gold);animation:spin 800ms linear infinite;flex:none}
 #lfR .bad{padding:16px 4px;color:var(--sub);font-size:13px;line-height:20px}
 
+body.desk #p-dl:not(.on){display:none}
+
 /* iPhone and iPad */
 html.ios,html.ios body{height:100vh;height:100lvh}
 .ios #bVol,.ios #sExport{display:none}

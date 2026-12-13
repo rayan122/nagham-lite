@@ -1,7 +1,7 @@
 /* نَغَم لايت للآيفون · يقوم بدور التطبيق الأصلي داخل المتصفح: المكتبة والتشغيل والإضافة */
 (() => {
   "use strict";
-  const VERSION = "2.6";
+  const VERSION = "2.6.1";
   const DBN = "nagham-lite", ST = { items: "items", files: "files", covers: "covers" };
   const emit = (name, data) => setTimeout(() => window.nagham && window.nagham.event(name, data), 0);
   document.documentElement.classList.add("ios");
@@ -435,7 +435,7 @@ registerProcessor("nagham-pitch", P);`;
   function pcState() { return JSON.stringify(pc ? { on: true, name: pc.name || "كمبيوترك", online: pcOnline } : { on: false }); }
   async function pcCheck() {
     if (!pc) { pcOnline = null; emit("pc", JSON.parse(pcState())); return; }
-    try { const h = await pcJson("/api/hello", {}, 8000); pcOnline = true; if (h.name && h.name !== pc.name) { pc.name = h.name; localStorage.setItem(PCK, JSON.stringify(pc)); } }
+    try { const h = await pcJson("/api/hello", {}, 8000); pcOnline = true; const caps = Array.isArray(h.caps) ? h.caps : []; if ((h.name && h.name !== pc.name) || String(caps) !== String(pc.caps || [])) { if (h.name) pc.name = h.name; pc.caps = caps; localStorage.setItem(PCK, JSON.stringify(pc)); plugPc(); } }
     catch (e) { pcOnline = false; }
     emit("pc", JSON.parse(pcState()));
   }
@@ -443,15 +443,50 @@ registerProcessor("nagham-pitch", P);`;
     const p = parsePair(text);
     if (!p) { emit("pc", { on: !!pc, error: "هذا مو رابط ربط نَغَم. خذه من نَغَم في الكمبيوتر، من الإعدادات › ربط الآيفون" }); return; }
     const old = pc; pc = p;
-    try { const h = await pcJson("/api/hello", {}, 10000); pc.name = h.name || p.name || "كمبيوترك"; localStorage.setItem(PCK, JSON.stringify(pc)); pcOnline = true; plugPc(); emit("pc", { ...JSON.parse(pcState()), paired: true }); }
+    try { const h = await pcJson("/api/hello", {}, 10000); pc.name = h.name || p.name || "كمبيوترك"; pc.caps = Array.isArray(h.caps) ? h.caps : []; localStorage.setItem(PCK, JSON.stringify(pc)); pcOnline = true; plugPc(); emit("pc", { ...JSON.parse(pcState()), paired: true }); }
     catch (e) { pc = old; emit("pc", { on: !!pc, error: e.why }); }
   }
   function pcForget() { pc = null; pcOnline = null; localStorage.removeItem(PCK); plugPc(); emit("pc", { on: false }); }
 
-  function pcSearch(q) {
-    pcJson("/api/search?q=" + encodeURIComponent(q), {}, 30000).then((d) => emit("search", { ...d, q }))
-      .catch((e) => emit("search", { q, error: e.why }));
+  function pcSearch(q, kind) {
+    const k = kind === "video" || kind === "audio" ? kind : "";
+    pcJson("/api/search?q=" + encodeURIComponent(q) + (k ? "&kind=" + k : ""), {}, 40000).then((d) => emit("search", { ...d, q, kind: k }))
+      .catch((e) => emit("search", { q, kind: k, error: e.why }));
   }
+
+  // the 30-second listen: the computer cuts it, the phone plays it
+  const pv = new Audio();
+  pv.preload = "auto";
+  let pvTok = 0, pvUrl = "", pvT = 0, pvBlob = "";
+  const SILENT = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
+  function pvHalt() {
+    clearTimeout(pvT); pv.onplaying = pv.onended = pv.onerror = null; pv.pause();
+    if (pvBlob) { URL.revokeObjectURL(pvBlob); pvBlob = ""; }
+  }
+  function pcPreview(url, dur) {
+    const my = ++pvTok;
+    pvHalt(); pvUrl = url = String(url || "");
+    // iPhone lets a sound start later only if it was started inside the tap, so start silence now
+    try { pv.src = SILENT; pv.play().catch(() => {}); } catch (_) {}
+    emit("preview", { url, state: "loading" });
+    pcFetch("/api/preview?url=" + encodeURIComponent(url) + "&dur=" + (Math.round(+dur) || 0), {}, 90000)
+      .then((r) => r.blob())
+      .then((b) => {
+        if (my !== pvTok) return;
+        pvBlob = URL.createObjectURL(b);
+        pv.onplaying = () => {
+          if (my !== pvTok) return; pv.onplaying = null;
+          au.pause();   // two songs never play over each other
+          emit("preview", { url, state: "playing" });
+          pvT = setTimeout(() => { if (my === pvTok) pcPreviewStop(); }, 30400);
+        };
+        pv.onended = () => { if (my === pvTok) pcPreviewStop(); };
+        pv.onerror = () => { if (my !== pvTok) return; pvHalt(); pvUrl = ""; emit("preview", { url, state: "error", error: "ما قدرت أشغّل المقطع" }); };
+        pv.src = pvBlob; pv.play().catch(() => { if (my === pvTok) { pvHalt(); pvUrl = ""; emit("preview", { url, state: "error", error: "اضغط تشغيل مرة ثانية" }); } });
+      })
+      .catch((e) => { if (my !== pvTok) return; pvHalt(); pvUrl = ""; emit("preview", { url, state: "error", error: e.why === undefined ? "ما قدرت أجيب المقطع الحين" : e.why }); });
+  }
+  function pcPreviewStop() { const was = pvUrl; pvTok++; pvHalt(); pvUrl = ""; if (was) emit("preview", { url: was, state: "ended" }); }
   function pcFormats(url) {
     pcJson("/api/formats?url=" + encodeURIComponent(url), {}, 40000).then((d) => emit("formats", { ...d, url }))
       .catch((e) => emit("formats", { url, error: e.why }));
@@ -521,9 +556,14 @@ registerProcessor("nagham-pitch", P);`;
   // app.js asks has("search") etc. at the moment of use, so these come and go with the connection
   function plugPc() {
     const N = window.NaghamNative; if (!N) return;
+    const caps = pc && Array.isArray(pc.caps) ? pc.caps : [];
     if (pc) Object.assign(N, { search: pcSearch, formats: pcFormats, downloadWith: pcDownload, cancel: pcCancel,
       jobs: () => JSON.stringify(pcJobs), clearJobs: () => { pcJobs = pcJobs.filter((j) => !j.finished); } });
     else { delete N.search; Object.assign(N, { formats, downloadWith: aShellDownload, cancel: () => {}, jobs: () => "[]", clearJobs: () => {} }); }
+    // a computer with the newer Nagham Lite splits songs from videos and cuts the 30-second listen
+    if (caps.includes("kind")) N.searchKind = pcSearch; else delete N.searchKind;
+    if (caps.includes("preview")) Object.assign(N, { preview: pcPreview, previewStop: pcPreviewStop });
+    else { if (pvUrl) pcPreviewStop(); delete N.preview; delete N.previewStop; }
   }
   const aShellDownload = (url, mode, fmt, height) => { copy(command(url, mode, +height || 0)); return SAID; };
   document.addEventListener("visibilitychange", () => { if (!document.hidden && pc) { pcCheck(); pcPoll(); } });
