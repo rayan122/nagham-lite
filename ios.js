@@ -1,7 +1,7 @@
 /* نَغَم لايت للآيفون · يقوم بدور التطبيق الأصلي داخل المتصفح: المكتبة والتشغيل والإضافة */
 (() => {
   "use strict";
-  const VERSION = "2.6.1";
+  const VERSION = "2.7";
   const DBN = "nagham-lite", ST = { items: "items", files: "files", covers: "covers" };
   const emit = (name, data) => setTimeout(() => window.nagham && window.nagham.event(name, data), 0);
   document.documentElement.classList.add("ios");
@@ -24,8 +24,11 @@
 
   let items = [];               // metadata of every saved file
   const blobs = new Map(), urls = new Map(), coverUrls = new Map();
-  const urlOf = (id) => { if (!urls.has(id) && blobs.has(id)) urls.set(id, URL.createObjectURL(blobs.get(id))); return urls.get(id) || ""; };
-  const byId = (id) => items.find((i) => i.id === id);
+  const urlOf = (id) => {
+    if (id < 0) return pcItemUrl(-id);
+    if (!urls.has(id) && blobs.has(id)) urls.set(id, URL.createObjectURL(blobs.get(id))); return urls.get(id) || "";
+  };
+  const byId = (id) => id < 0 ? pcSynth(-id) : items.find((i) => i.id === id);
   let ready = false;
 
   async function loadAll() {
@@ -124,7 +127,7 @@
     if (coverUrls.has(id)) { URL.revokeObjectURL(coverUrls.get(id)); coverUrls.delete(id); }
   }
 
-  async function importOne(file) {
+  async function importOne(file, hint) {
     const m = await window.NaghamMeta.readMeta(file);
     if (m.kind !== "audio" && m.kind !== "video") return "skipped";
     if (!m.duration || (m.kind === "video" && !m.height)) {
@@ -137,6 +140,9 @@
     let title = cleanTitle(m.title || ""), artist = m.artist || m.albumArtist || "";
     if (!title) { const [a, t] = splitName(stem); title = t || stem || "بدون عنوان"; if (!artist) artist = a; }
     else { const [a, t] = fromTitle(title, artist); artist = a; title = t; }
+    // a song taken from the computer keeps the names the computer's library already has
+    if (hint && hint.title) { title = hint.title; artist = hint.artist || ""; if (hint.album) m.album = hint.album; }
+    if (hint && hint.cover && !m.cover) m.cover = hint.cover;
     const it = {
       kind: m.kind, title, artist: artist.trim(), album: m.kind === "audio" ? (m.album || "") : "", track: parseInt(m.track, 10) || 0,
       duration: m.duration || 0, ext: m.ext, codec: m.codec, lossless: !!m.lossless,
@@ -144,12 +150,16 @@
       size: file.size, mime: file.type || "", name: file.name || "", qhash: await quickHash(file), added: Date.now(), played: 0, plays: 0,
     };
     it.nkey = normKey(it.artist, it.title);
+    if (hint && hint.pc) it.pc = hint.pc;
+    // the phone already has it: link that copy to the computer's song instead of keeping two
+    const link = async (x) => { if (hint && hint.pc && x && x.pc !== hint.pc) { x.pc = hint.pc; try { tx([ST.items], "readwrite").objectStore(ST.items).put(x); } catch (_) {} } return "duplicate"; };
 
     let replace = null;
     if (settings.dedupe !== false) {
-      if (items.some((x) => x.qhash === it.qhash)) return "duplicate";
+      const twin = items.find((x) => x.qhash === it.qhash);
+      if (twin) return link(twin);
       const same = items.find((x) => x.kind === it.kind && x.nkey === it.nkey && it.nkey !== "|" && Math.abs((x.duration || 0) - it.duration) <= 3);
-      if (same) { if (score(it) > score(same) * 1.05) replace = same; else return "duplicate"; }
+      if (same) { if (score(it) > score(same) * 1.05) replace = same; else return link(same); }
     }
     const cover = m.cover ? await shrinkCover(m.cover) : null;
     const t = tx([ST.items, ST.files, ST.covers], "readwrite");
@@ -207,6 +217,17 @@
     });
     out.sort((a, b) => (a.artist || "￿").localeCompare(b.artist || "￿", "ar") || (byId(a.id).album || "").localeCompare(byId(b.id).album || "", "ar")
       || (byId(a.id).track || 0) - (byId(b.id).track || 0) || a.title.localeCompare(b.title, "ar"));
+    if (pcHas("library") && pcLib.length) {
+      const links = pcLinks(), onPhone = new Map([...links].map(([p, ph]) => [ph, p]));
+      for (const o of out) if (onPhone.has(o.id)) { o.loc = "ok"; o.pcId = onPhone.get(o.id); }
+      for (const p of pcLib) {
+        if (links.has(p.id)) continue;
+        const g = pcGetting.get(p.id);
+        out.push({ id: -p.id, kind: p.kind, title: p.title, artist: p.artist, album: p.album, duration: p.duration, quality: p.quality,
+          lossless: p.lossless, size: p.size, added: pcTime(p.added), cover: p.cover ? pcCoverUrl(p.id) : "", pcOnly: true,
+          loc: g != null ? "ing" : "dl", prog: g || 0, pcId: p.id });
+      }
+    }
     return { items: out, stats: { total: audio + video, audio, video, lossless: ll } };
   }
 
@@ -225,16 +246,19 @@
 
   function stopPlayer() { au.pause(); au.removeAttribute("src"); au.load(); P.id = 0; P.index = -1; P.loading = false; emit("player"); }
 
+  let pendSeek = null;
   function load(i, autoplay = true) {
     if (i < 0 || i >= P.queue.length) return;
     const id = P.queue[i], it = byId(id);
-    P.index = i; P.id = id; P.error = "";
-    if (!it || !blobs.has(id)) { P.error = "الملف مو موجود."; emit("player"); return; }
+    P.index = i; P.id = id; P.error = ""; pendSeek = null;
+    if (!it || (id > 0 && !blobs.has(id)) || (id < 0 && !pc)) { P.error = "الملف مو موجود."; emit("player"); return; }
     P.loading = true;
+    // the computer's link answers with permission to read the sound, so the studio still works on it
+    if (id < 0) au.crossOrigin = "anonymous"; else au.removeAttribute("crossorigin");
     au.src = urlOf(id);
     if (autoplay) au.play().catch((e) => { P.loading = false; if (e && e.name === "NotAllowedError") { emit("player"); } });
     it.played = Date.now(); it.plays = (it.plays || 0) + 1;
-    try { tx([ST.items], "readwrite").objectStore(ST.items).put(it); } catch (_) {}
+    if (id > 0) { try { tx([ST.items], "readwrite").objectStore(ST.items).put(it); } catch (_) {} }
     setSession(it);
     emit("player");
   }
@@ -242,7 +266,7 @@
   function setSession(it) {
     if (!ms) return;
     try {
-      const art = coverUrls.get(it.id);
+      const art = it.id < 0 ? (it.cover ? pcCoverUrl(-it.id) : "") : coverUrls.get(it.id);
       ms.metadata = new MediaMetadata({ title: it.title, artist: it.artist || "", album: it.album || "نَغَم", artwork: art ? [{ src: art, sizes: "600x600", type: "image/jpeg" }] : [{ src: "icon-512.png", sizes: "512x512", type: "image/png" }] });
     } catch (_) {}
   }
@@ -261,7 +285,7 @@
   au.addEventListener("playing", () => { P.loading = false; if (ms) ms.playbackState = "playing"; posState(); emit("player"); });
   au.addEventListener("pause", () => { if (ms) ms.playbackState = "paused"; emit("player"); maybeReload(); });
   au.addEventListener("waiting", () => { P.loading = true; emit("player"); });
-  au.addEventListener("loadedmetadata", () => { P.loading = au.paused ? false : P.loading; posState(); emit("player"); });
+  au.addEventListener("loadedmetadata", () => { if (pendSeek != null) { try { au.currentTime = pendSeek; } catch (_) {} pendSeek = null; } P.loading = au.paused ? false : P.loading; posState(); emit("player"); });
   au.addEventListener("timeupdate", () => { const n = Date.now(); if (n - posT > 4000) { posT = n; posState(); } });
   au.addEventListener("ended", () => {
     if (P.sleepEnd) { P.sleepEnd = false; au.currentTime = 0; emit("player"); return; }
@@ -302,22 +326,30 @@ class P extends AudioWorkletProcessor {
   }
 }
 registerProcessor("nagham-pitch", P);`;
+  const ROOM_IR = { room: [0.9, 0.012, 3.2], hall: [2.4, 0.022, 2.6], stage: [4.2, 0.035, 2.1] }, irCache = {};
+  function roomIr(c, room) {
+    if (irCache[room]) return irCache[room];
+    const [sec, pre, curve] = ROOM_IR[room], n = Math.floor(c.sampleRate * sec), p0 = Math.floor(c.sampleRate * pre), b = c.createBuffer(2, n, c.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = b.getChannelData(ch); let lp = 0;
+      for (let i = p0; i < n; i++) { const x = (i - p0) / (n - p0), k = 0.35 + 0.6 * x; lp = lp * k + (Math.random() * 2 - 1) * (1 - k); d[i] = lp * Math.pow(1 - x, curve); }
+    }
+    return (irCache[room] = b);
+  }
   const linked = () => Math.abs(fx.pitch - 12 * Math.log2(fx.speed || 1)) < 0.05;
-  const needsGraph = () => !!(fx.bass || fx.treble || fx.reverb || fx.lofi || fx.eightD || (!linked() && Math.abs(fx.pitch) > 0.05));
+  const needsGraph = () => !!(fx.bass || fx.treble || fx.reverb || fx.reverbPct || fx.lofi || fx.eightD || (!linked() && Math.abs(fx.pitch) > 0.05));
   function wake() { if (ctx && ctx.state !== "running") ctx.resume().then(graph, () => {}); }
   // the player is connected only once the context really runs, so a blocked context can never silence the song
   function graph() {
     if (!ctx || G || ctx.state !== "running") return;
     const mk = (type, f, q) => { const n = ctx.createBiquadFilter(); n.type = type; n.frequency.value = f; if (q) n.Q.value = q; return n; };
-    const sec = 2.6, len = Math.floor(ctx.sampleRate * sec), ir = ctx.createBuffer(2, len, ctx.sampleRate);
-    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.4); }
     G = { src: ctx.createMediaElementSource(au), pitch: null, bass: mk("lowshelf", 100), treble: mk("highshelf", 3000), lofi: mk("lowpass", 22000, 0.5),
-      dry: ctx.createGain(), wet: ctx.createGain(), verb: ctx.createConvolver(), pan: ctx.createStereoPanner(), lfo: null, out: ctx.createGain() };
-    G.verb.buffer = ir;
+      dry: ctx.createGain(), wet: ctx.createGain(), verb: ctx.createConvolver(), pan: ctx.createStereoPanner(), lfo: null, out: ctx.createGain(),
+      pre: ctx.createGain(), lim: ctx.createDynamicsCompressor(), route: null, room: "" };
     G.bass.connect(G.treble); G.treble.connect(G.lofi);
-    G.lofi.connect(G.dry); G.lofi.connect(G.verb); G.verb.connect(G.wet);
-    G.dry.connect(G.pan); G.wet.connect(G.pan); G.pan.connect(G.out); G.out.connect(ctx.destination);
-    G.src.connect(G.bass);
+    G.lofi.connect(G.dry); G.verb = null;
+    G.dry.connect(G.pan); G.wet.connect(G.pan); G.pan.connect(G.out); G.out.connect(G.lim); G.lim.connect(ctx.destination); G.pre.connect(G.bass);
+    G.lim.threshold.value = -1; G.lim.knee.value = 2; G.lim.ratio.value = 20; G.lim.attack.value = 0.002; G.lim.release.value = 0.12;
     if (ctx.audioWorklet) {
       const url = URL.createObjectURL(new Blob([PS_CODE], { type: "text/javascript" }));
       ctx.audioWorklet.addModule(url).then(() => { G.pitch = new AudioWorkletNode(ctx, "nagham-pitch", { outputChannelCount: [2] }); applyFx(); }).catch(() => {});
@@ -330,15 +362,28 @@ registerProcessor("nagham-pitch", P);`;
     au.defaultPlaybackRate = sp; au.playbackRate = sp;
     if (!G) return;
     const t = ctx.currentTime, want = !lk && Math.abs(fx.pitch) > 0.05 && G.pitch;
-    G.src.disconnect(); if (G.pitch) G.pitch.disconnect();
-    if (want) { G.src.connect(G.pitch); G.pitch.connect(G.bass); G.pitch.parameters.get("ratio").setValueAtTime(Math.pow(2, fx.pitch / 12), t); }
-    else G.src.connect(G.bass);
-    G.bass.gain.setTargetAtTime(+fx.bass || 0, t, 0.05);
-    G.treble.gain.setTargetAtTime(+fx.treble || 0, t, 0.05);
+    if (G.route !== !!want) {
+      G.src.disconnect(); if (G.pitch) G.pitch.disconnect();
+      if (want) { G.src.connect(G.pitch); G.pitch.connect(G.pre); } else G.src.connect(G.pre);
+      G.route = !!want;
+    }
+    if (want) G.pitch.parameters.get("ratio").setTargetAtTime(Math.pow(2, fx.pitch / 12), t, 0.03);
+    const bass = +fx.bass || 0, treb = +fx.treble || 0;
+    G.pre.gain.setTargetAtTime(Math.pow(10, -(Math.max(0, bass) * 0.8 + Math.max(0, treb) * 0.4) / 20), t, 0.03);
+    G.bass.gain.setTargetAtTime(bass, t, 0.03);
+    G.treble.gain.setTargetAtTime(treb, t, 0.03);
     G.lofi.frequency.setTargetAtTime(fx.lofi ? 3600 : 22000, t, 0.05);
-    const wet = [0, 0.22, 0.4, 0.62][Math.max(0, Math.min(3, fx.reverb | 0))];
-    G.wet.gain.setTargetAtTime(wet, t, 0.05);
-    G.dry.gain.setTargetAtTime(1 - wet * 0.35, t, 0.05);
+    const room = ROOM_IR[fx.room] ? fx.room : "hall";
+    if (G.room !== room) {
+      const v = ctx.createConvolver(); v.buffer = roomIr(ctx, room);
+      G.lofi.connect(v); v.connect(G.wet);
+      if (G.verb) { try { G.lofi.disconnect(G.verb); } catch (_) {} G.verb.disconnect(); }
+      G.verb = v; G.room = room;
+    }
+    const pct = fx.reverbPct != null ? +fx.reverbPct || 0 : [0, 22, 45, 70][Math.max(0, Math.min(3, fx.reverb | 0))];
+    const wet = Math.min(1, pct / 100) * 0.75;
+    G.wet.gain.setTargetAtTime(wet, t, 0.03);
+    G.dry.gain.setTargetAtTime(1 - wet * 0.3, t, 0.03);
     G.out.gain.setTargetAtTime(fx.lofi ? 0.9 : 1, t, 0.05);
     if (fx.eightD && !G.lfo) {
       G.lfo = ctx.createOscillator(); G.lfo.frequency.value = 0.125;
@@ -435,7 +480,7 @@ registerProcessor("nagham-pitch", P);`;
   function pcState() { return JSON.stringify(pc ? { on: true, name: pc.name || "كمبيوترك", online: pcOnline } : { on: false }); }
   async function pcCheck() {
     if (!pc) { pcOnline = null; emit("pc", JSON.parse(pcState())); return; }
-    try { const h = await pcJson("/api/hello", {}, 8000); pcOnline = true; const caps = Array.isArray(h.caps) ? h.caps : []; if ((h.name && h.name !== pc.name) || String(caps) !== String(pc.caps || [])) { if (h.name) pc.name = h.name; pc.caps = caps; localStorage.setItem(PCK, JSON.stringify(pc)); plugPc(); } }
+    try { const h = await pcJson("/api/hello", {}, 8000); pcOnline = true; const caps = Array.isArray(h.caps) ? h.caps : []; if ((h.name && h.name !== pc.name) || String(caps) !== String(pc.caps || [])) { if (h.name) pc.name = h.name; pc.caps = caps; localStorage.setItem(PCK, JSON.stringify(pc)); plugPc(); } pcLibLoad(); }
     catch (e) { pcOnline = false; }
     emit("pc", JSON.parse(pcState()));
   }
@@ -446,7 +491,7 @@ registerProcessor("nagham-pitch", P);`;
     try { const h = await pcJson("/api/hello", {}, 10000); pc.name = h.name || p.name || "كمبيوترك"; pc.caps = Array.isArray(h.caps) ? h.caps : []; localStorage.setItem(PCK, JSON.stringify(pc)); pcOnline = true; plugPc(); emit("pc", { ...JSON.parse(pcState()), paired: true }); }
     catch (e) { pc = old; emit("pc", { on: !!pc, error: e.why }); }
   }
-  function pcForget() { pc = null; pcOnline = null; localStorage.removeItem(PCK); plugPc(); emit("pc", { on: false }); }
+  function pcForget() { pc = null; pcOnline = null; localStorage.removeItem(PCK); pcLib = []; localStorage.removeItem(PCL); plugPc(); emit("pc", { on: false }); emit("library"); }
 
   function pcSearch(q, kind) {
     const k = kind === "video" || kind === "audio" ? kind : "";
@@ -497,7 +542,7 @@ registerProcessor("nagham-pitch", P);`;
     pcJson("/api/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, mode, fmt: fmt || "", height: +height || 0 }) })
       .then((d) => { j.pcId = d.id; pcPoll(); })
       .catch((e) => { j.state = "error"; j.error = e.why; j.finished = true; emit("jobs"); });
-    return "بدأ التحميل في كمبيوترك، ويوصل المكتبة أول ما يخلص";
+    return pcHas("library") ? "بدأ التحميل في كمبيوترك، وينحفظ في مكتبته. تنزله على جوالك من زر التحميل جنبه" : "بدأ التحميل في كمبيوترك، ويوصل المكتبة أول ما يخلص";
   }
   async function bringHome(j, r) {
     j.state = "organizing"; j.progress = 100; emit("jobs");
@@ -524,6 +569,7 @@ registerProcessor("nagham-pitch", P);`;
         if (!r) { j.state = "error"; j.error = "الكمبيوتر ما عاد يعرف هالتحميل"; j.finished = true; continue; }
         Object.assign(j, { title: r.title || j.title, current: r.title || "", progress: r.progress || 0, speed: r.speed || 0, state: r.state === "ready" ? j.state : r.state });
         if (r.state === "error") { j.error = r.error || "ما اكتمل"; j.finished = true; }
+        else if (r.lib && r.state === "done") { j.result = r.result || {}; j.where = "pc"; j.finished = true; pcLibLoad(); }
         else if (r.state === "ready") bringHome(j, r);
       }
     } catch (e) { /* the computer is busy or asleep; try again */ }
@@ -553,6 +599,84 @@ registerProcessor("nagham-pitch", P);`;
       tick();
     });
   }
+  // ---------- the computer's library on the phone ----------
+  const PCL = "nagham.pclib";
+  let pcLib = (() => { try { return JSON.parse(localStorage.getItem(PCL) || "[]"); } catch (_) { return []; } })();
+  const pcGetting = new Map();                   // computer id -> percent while it comes to the phone
+  const pcHas = (c) => !!(pc && Array.isArray(pc.caps) && pc.caps.includes(c));
+  const pcTime = (t) => (t && t < 1e11 ? t * 1000 : t || 0);
+  const pcItemUrl = (pid, dl) => pc ? `${pc.url}/api/item/${pid}?k=${encodeURIComponent(pc.key)}${dl ? "&dl=1" : ""}` : "";
+  const pcCoverUrl = (pid) => pc ? `${pc.url}/api/cover/${pid}?k=${encodeURIComponent(pc.key)}` : "";
+  const pcSynth = (pid) => {
+    const p = pcLib.find((x) => x.id === pid); if (!p) return undefined;
+    return { id: -pid, kind: p.kind, title: p.title, artist: p.artist, album: p.album, duration: p.duration, cover: p.cover, pcOnly: true };
+  };
+  // computer id -> phone id, for songs the phone already keeps (taken from the computer, or the same song added before)
+  function pcLinks() {
+    const m = new Map(), byKey = new Map();
+    for (const it of items) { if (it.pc) m.set(it.pc, it.id); else byKey.set(it.kind + "|" + (it.nkey || normKey(it.artist, it.title)), it); }
+    for (const p of pcLib) {
+      if (m.has(p.id)) continue;
+      const it = byKey.get(p.kind + "|" + normKey(p.artist, p.title));
+      if (it && Math.abs((it.duration || 0) - (p.duration || 0)) <= 4) m.set(p.id, it.id);
+    }
+    return m;
+  }
+  async function pcLibLoad() {
+    if (!pcHas("library")) return;
+    try {
+      const d = await pcJson("/api/library", {}, 20000);
+      const next = Array.isArray(d.items) ? d.items : [], txt = JSON.stringify(next);
+      if (txt === JSON.stringify(pcLib)) return;   // nothing new: keep the list on screen as it is
+      pcLib = next;
+      try { localStorage.setItem(PCL, txt); } catch (_) {}
+      emit("library");
+    } catch (_) { /* asleep or away: keep the list we had */ }
+  }
+  // keep a song from the computer on the phone, so it plays without the computer or the internet
+  async function pcGet(pid) {
+    pid = Math.abs(+pid);
+    if (!pcHas("library") || pcGetting.has(pid)) return;
+    const p = pcLib.find((x) => x.id === pid); if (!p) return;
+    pcGetting.set(pid, 0); emit("pcget", { id: -pid, p: 0 });
+    try {
+      const r = await pcFetch(`/api/item/${pid}?dl=1`, {}, 30 * 60000);
+      const total = +r.headers.get("Content-Length") || p.size || 0;
+      let blob;
+      if (r.body && r.body.getReader && total) {
+        const rd = r.body.getReader(), parts = []; let got = 0, last = 0;
+        for (;;) {
+          const { done: end, value } = await rd.read(); if (end) break;
+          parts.push(value); got += value.length;
+          const pct = Math.min(99, Math.round(got * 100 / total));
+          if (pct !== last) { last = pct; pcGetting.set(pid, pct); emit("pcget", { id: -pid, p: pct }); }
+        }
+        blob = new Blob(parts, { type: r.headers.get("Content-Type") || "" });
+      } else blob = await r.blob();
+      const cd = r.headers.get("Content-Disposition") || "", nm = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+      const name = nm ? decodeURIComponent(nm[1]) : `${p.title || "song"}.m4a`;
+      let cover = null;
+      if (p.cover) { try { cover = await (await pcFetch(`/api/cover/${pid}`, {}, 20000)).blob(); } catch (_) {} }
+      if (!ready) await readyP;
+      const res = await importOne(new File([blob], name, { type: blob.type }), { pc: pid, title: p.title, artist: p.artist, album: p.album, cover });
+      pcGetting.delete(pid);
+      const got = items.find((x) => x.pc === pid);
+      emit("pcget", { id: -pid, done: true, ok: !!got, to: got ? got.id : 0, title: p.title, why: got ? "" : String(res || "") });
+    } catch (e) {
+      pcGetting.delete(pid);
+      emit("pcget", { id: -pid, error: e.why || (e && (e.name === "QuotaExceededError" || /quota/i.test(e.message || "")) ? "مساحة الجوال ما تكفي" : "ما قدرت أنزلها على جوالك") });
+    }
+    emit("library");
+  }
+  function remoteState() {
+    pcJson("/api/remote", {}, 8000).then((d) => emit("remote", d)).catch((e) => emit("remote", { ok: false, error: e.why }));
+  }
+  function remoteSend(json) {
+    let body = {}; try { body = JSON.parse(json); } catch (_) {}
+    pcJson("/api/remote", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, 8000)
+      .then((d) => emit("remote", d)).catch((e) => emit("remote", { ok: false, error: e.why }));
+  }
+
   // app.js asks has("search") etc. at the moment of use, so these come and go with the connection
   function plugPc() {
     const N = window.NaghamNative; if (!N) return;
@@ -564,6 +688,11 @@ registerProcessor("nagham-pitch", P);`;
     if (caps.includes("kind")) N.searchKind = pcSearch; else delete N.searchKind;
     if (caps.includes("preview")) Object.assign(N, { preview: pcPreview, previewStop: pcPreviewStop });
     else { if (pvUrl) pcPreviewStop(); delete N.preview; delete N.previewStop; }
+    // a computer with Nagham Lite 2.7 keeps every download in its own library and takes the remote
+    if (caps.includes("library")) Object.assign(N, { pcGet, pcLibReload: pcLibLoad });
+    else { delete N.pcGet; delete N.pcLibReload; }
+    if (caps.includes("remote")) Object.assign(N, { remoteState, remote: remoteSend });
+    else { delete N.remoteState; delete N.remote; }
   }
   const aShellDownload = (url, mode, fmt, height) => { copy(command(url, mode, +height || 0)); return SAID; };
   document.addEventListener("visibilitychange", () => { if (!document.hidden && pc) { pcCheck(); pcPoll(); } });
@@ -710,7 +839,7 @@ registerProcessor("nagham-pitch", P);`;
       else { P.queue = nq; P.qgen++; load(index); }
     },
     toggle, pause: () => au.pause(), next, prev,
-    seek: (sec) => { if (P.id) { au.currentTime = sec; posState(); } },
+    seek: (sec) => { if (P.id) { if (au.readyState < 1) pendSeek = sec; else au.currentTime = sec; posState(); } },
     skip, jump: (i) => load(i),
     share: (id) => {
       const it = byId(id), b = blobs.get(id);
@@ -727,7 +856,7 @@ registerProcessor("nagham-pitch", P);`;
       playing: !!P.id && !au.paused, loading: P.loading, qgen: P.qgen, error: P.error, sleepAt: P.sleepAt, sleepEnd: P.sleepEnd }),
     queue: () => JSON.stringify(P.queue),
     mediaUrl: (id) => urlOf(id),
-    remove: (id) => { if (P.id === id) stopPlayer(); forget(id); removeStored(id).catch(() => {}); localStorage.removeItem(LK(id)); localStorage.removeItem(BK(id)); return true; },
+    remove: (id) => { if (id < 0) return false; if (P.id === id) stopPlayer(); forget(id); removeStored(id).catch(() => {}); localStorage.removeItem(LK(id)); localStorage.removeItem(BK(id)); return true; },
     pickFiles, pickFolder: pickFiles,
     paste: () => (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText().catch(() => "") : ""),
     setSetting: (k, v) => { settings[k] = v === "true" ? true : v === "false" ? false : v; saveSettings(); },

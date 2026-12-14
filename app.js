@@ -106,15 +106,62 @@
     const d = J(N.library(), {});
     S.items = (d.items || []).map((i) => ({ plays: 0, played: 0, ...i }));
     S.byId = new Map(S.items.map((i) => [i.id, i]));
+    movePcIds();
     renderLib();
     if (S.list) renderList();
     if ($("#o-search").classList.contains("on")) renderSearch();
+  }
+
+  // a computer song that came down to the phone gets the phone's id: its heart, lists and studio setting go with it
+  function movePcIds() {
+    const to = new Map();
+    for (const it of S.items) if (it.id > 0 && it.pcId) to.set(-it.pcId, it.id);
+    if (!to.size) return;
+    let moved = false;
+    const mv = (x) => { if (x < 0 && !S.byId.has(x) && to.has(x)) { moved = true; return to.get(x); } return x; };
+    D.fav = [...new Set(D.fav.map(mv))];
+    D.lists.forEach((l) => { l.items = [...new Set(l.items.map(mv))]; });
+    for (const k of Object.keys(D.fx)) { const n = +k, m = mv(n); if (m !== n) { if (!D.fx[m]) D.fx[m] = D.fx[k]; delete D.fx[k]; } }
+    if (moved) saveData();
+  }
+  const pcLibOn = () => S.items.some((i) => i.loc);
+  // ✓ on the phone, a download button for a song that is only on the computer, a ring while it comes down
+  const locHtml = (it) => !it.loc ? ""
+    : it.loc === "ok" ? `<span class="loc ok" aria-label="على جوالك">${icon("check")}</span>`
+    : it.loc === "ing" ? `<span class="loc ing" style="--p:${Math.round(it.prog || 0)}%" aria-label="ينزل لجوالك"><i></i></span>`
+    : `<button class="loc dl pr" data-get="${it.id}" aria-label="نزّلها على جوالك">${icon("dl")}</button>`;
+  function getToPhone(id) {
+    const it = byId(id); if (!it || !it.pcOnly || !has("pcGet")) return;
+    it.loc = "ing"; it.prog = 0; setLoc(id, 0);
+    buzz(); N.pcGet(id);
+  }
+  function setLoc(id, p) {
+    $$(`.row[data-id="${id}"] .loc`).forEach((el) => { el.outerHTML = locHtml({ loc: "ing", prog: p, id }); });
+  }
+  function onPcGet(d) {
+    const it = byId(d.id);
+    if (d.p != null && !d.done && !d.error) { if (it) { it.loc = "ing"; it.prog = d.p; } setLoc(d.id, d.p); return; }
+    if (d.done) toast(d.ok ? `نزلت «${d.title || "الأغنية"}» على جوالك، وتشتغل بدون نت` : d.why === "duplicate" ? "هذي موجودة في جوالك من قبل" : "ما قدرت أضيفها لجوالك", 4200);
+    else if (d.error) toast(d.error, 5000);
+  }
+  function lpcHtml() {
+    const pc = has("pcState") ? J(N.pcState(), {}) : {};
+    const ph = !!D.prefs.onPhone;
+    return `<div class="lpc"><span class="dot${pc.online === false ? " off" : ""}"></span><span class="t">مكتبة <b>${esc(pc.name || "الكمبيوتر")}</b></span>
+      ${has("remoteState") ? `<button class="rmb pr" id="rmOpen" aria-label="تحكم باللي يشتغل على الكمبيوتر">${icon("play")}</button>` : ""}
+      <span class="seg" role="tablist"><button class="pr${ph ? "" : " on"}" role="tab" aria-selected="${!ph}" data-lpc="0">الكل</button><button class="pr${ph ? " on" : ""}" role="tab" aria-selected="${ph}" data-lpc="1">على جوالي</button></span></div>`;
   }
 
   const CHIPS = ["الكل", "أغاني", "فيديو", "المفضلة", "القوائم"];
   function renderChips() {
     $("#chips").innerHTML = CHIPS.map((t, i) => `<button class="chip pr${S.chip === i ? " on" : ""}" role="tab" aria-selected="${S.chip === i}" data-chip="${i}">${t}</button>`).join("");
   }
+  $("#libBody").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-lpc]");
+    if (b) { D.prefs.onPhone = b.dataset.lpc === "1"; saveData(); renderLib(); return; }
+    if (e.target.closest("#rmOpen")) { openRemote(); return; }
+    if (e.target.closest("#lnOk")) { D.prefs.lpcSeen = true; saveData(); const n = $(".lnote"); if (n) n.remove(); }
+  });
   $("#chips").addEventListener("click", (e) => { const b = e.target.closest("[data-chip]"); if (!b) return; S.chip = +b.dataset.chip; renderChips(); renderLib(); $("#p-lib").scrollTop = 0; });
 
   const rowHtml = (it, opts = {}) => DESK && !opts.handle ? deskRow(it) : rowPhone(it, opts);
@@ -123,7 +170,7 @@
       <div class="art" style="${artStyle(it)}">${artInner(it)}<span class="eqw" aria-hidden="true"><i></i><i></i><i></i></span></div>
       <div class="tx"><div class="ti t" dir="auto">${esc(it.title)}</div><div class="su t" dir="auto">${esc(it.artist || "غير معروف")}${it.album ? " · " + esc(it.album) : ""}</div></div>
       <button class="fav pr${isFav(it.id) ? " on" : ""}" data-fav="${it.id}" aria-label="${isFav(it.id) ? "شيل من المفضلة" : "أضف للمفضلة"}"><span>${icon("heart")}</span></button>
-      ${opts.handle ? `<span class="handle" data-handle aria-label="اسحب للترتيب">${icon("grip")}</span>` : `<div class="meta"><span>${fmt(it.duration)}</span><b>${it.kind === "video" ? esc(it.quality || "فيديو") : esc(it.quality)}</b></div>`}
+      ${locHtml(it)}${opts.handle ? `<span class="handle" data-handle aria-label="اسحب للترتيب">${icon("grip")}</span>` : `<div class="meta"><span>${fmt(it.duration)}</span><b>${it.kind === "video" ? esc(it.quality || "فيديو") : esc(it.quality)}</b></div>`}
     </div>`;
 
   let renderTok = 0;
@@ -144,21 +191,26 @@
   function renderLib() {
     const body = $("#libBody");
     if (S.chip === 4) { renderPlaylists(body); return; }
-    const all = S.items.slice().sort((a, b) => b.added - a.added);
+    const lpc = pcLibOn(), bar = lpc ? lpcHtml() : "";
+    document.body.classList.toggle("hasloc", lpc);
+    let all = S.items.slice().sort((a, b) => b.added - a.added);
+    if (lpc && D.prefs.onPhone) all = all.filter((i) => !i.pcOnly);
     const sets = [all, all.filter((i) => i.kind === "audio"), all.filter((i) => i.kind === "video"), D.fav.map(byId).filter(Boolean)];
     const titles = ["كل الأغاني", "الأغاني", "الفيديوهات", "المفضلة"];
     viewList = sets[S.chip];
     S.viewName = titles[S.chip];
     if (!S.items.length) {
-      body.innerHTML = `<div class="empty"><b>مكتبتك فاضية</b>حمّل من تبويب التنزيل، أو أضف ملفات من الجوال من الإعدادات.</div>`;
+      body.innerHTML = bar + `<div class="empty"><b>مكتبتك فاضية</b>حمّل من تبويب التنزيل، أو أضف ملفات من الجوال من الإعدادات.</div>`;
       return;
     }
     if (!viewList.length) {
-      body.innerHTML = S.chip === 3 ? `<div class="empty"><b>ما فيه مفضلة بعد</b>اضغط القلب جنب أي أغنية وتجي هنا.</div>` : `<div class="empty">ما فيه شي هنا بعد.</div>`;
+      body.innerHTML = bar + (lpc && D.prefs.onPhone && S.chip !== 3 ? `<div class="empty"><b>ما فيه شي على جوالك بعد</b>اضغط زر التحميل جنب أي أغنية في «الكل» وتنزل على جوالك.</div>` : "") + (lpc && D.prefs.onPhone && S.chip !== 3 ? "" : S.chip === 3 ? `<div class="empty"><b>ما فيه مفضلة بعد</b>اضغط القلب جنب أي أغنية وتجي هنا.</div>` : `<div class="empty">ما فيه شي هنا بعد.</div>`);
       return;
     }
     const cnt = S.chip === 2 ? `${AR(viewList.length)} مقطع` : songs(viewList.length);
-    body.innerHTML = `<div class="sec"><h2>${titles[S.chip]}</h2><span>${cnt}</span></div>${DESK ? deskHead() : ""}<div class="rows" id="libRows"></div>`;
+    const note = lpc && !D.prefs.onPhone && viewList.some((i) => i.loc) && !D.prefs.lpcSeen
+      ? `<p class="lnote">أغانيك كلها محفوظة في كمبيوترك. اللي عليها ✓ موجودة في جوالك وتشتغل بدون نت، والباقي تشتغل من الكمبيوتر أو تنزلها بزر التحميل.<button class="pr" id="lnOk">فهمت</button></p>` : "";
+    body.innerHTML = `${bar}<div class="sec"><h2>${titles[S.chip]}</h2><span>${cnt}</span></div>${DESK ? deskHead() : ""}<div class="rows" id="libRows"></div>${note}`;
     renderRows($("#libRows"), viewList);
   }
 
@@ -351,6 +403,8 @@
       if (S.chip === 3 && S.tab === "lib" && !on) setTimeout(renderLib, 400);
       return;
     }
+    const g = e.target.closest("[data-get]");
+    if (g) { e.stopPropagation(); getToPhone(+g.dataset.get); return; }
     const r = e.target.closest(".row"); if (!r) return;
     if (longFired) { longFired = false; return; }
     const id = +r.dataset.id;
@@ -374,11 +428,13 @@
       <button class="opt" data-a="play">${icon("play")}<span class="flex">شغّل</span></button>
       <button class="opt${isFav(id) ? " on" : ""}" data-a="fav"><span class="heart">${icon("heart")}</span><span class="flex">${isFav(id) ? "في المفضلة" : "أضف للمفضلة"}</span></button>
       ${it.artist ? `<button class="opt" data-a="art">${icon("user")}<span class="flex">كل أغاني ${esc(it.artist)}</span></button>` : ""}
-      ${has("share") ? `<button class="opt" data-a="share">${icon("share")}<span class="flex">${it.kind === "video" ? "شارك أو احفظ الفيديو" : "شارك أو احفظ الأغنية"}</span></button>` : ""}
+      ${it.pcOnly && has("pcGet") ? `<button class="opt" data-a="get">${icon("dl")}<span class="flex">نزّلها على جوالي</span></button>` : ""}
+      ${(it.pcOnly || it.pcId) && it.kind !== "video" && has("remote") ? `<button class="opt" data-a="pcplay">${icon("pc")}<span class="flex">شغّلها على الكمبيوتر</span></button>` : ""}
+      ${has("share") && !it.pcOnly ? `<button class="opt" data-a="share">${icon("share")}<span class="flex">${it.kind === "video" ? "شارك أو احفظ الفيديو" : "شارك أو احفظ الأغنية"}</span></button>` : ""}
       <h3 style="margin-top:12px">أضف إلى قائمة</h3>
       ${lists.map((l) => `<button class="opt${l.items.includes(id) ? " on" : ""}" data-l="${l.id}"><span class="chk">${icon("check")}</span><span class="flex t">${esc(l.name)}</span></button>`).join("")}
       <button class="opt" data-a="new">${icon("plus")}<span class="flex">قائمة جديدة</span></button>
-      <button class="opt danger" data-a="del">${icon("trash")}<span class="flex">احذف من الجهاز</span></button>`);
+      ${it.pcOnly ? `<p>محفوظة في كمبيوترك. تشتغل منه، أو نزّلها على جوالك عشان تشتغل بدون نت.</p>` : `<button class="opt danger" data-a="del">${icon("trash")}<span class="flex">${it.loc === "ok" ? "احذفها من جوالي" : "احذف من الجهاز"}</span></button>`}`);
     $("#sheet").onclick = (e) => {
       const l = e.target.closest("[data-l]");
       if (l) { toggleInList(l.dataset.l, id); l.classList.toggle("on"); return; }
@@ -390,6 +446,8 @@
       else if (act === "new") { closeSheet(); setTimeout(() => newListSheet(id), 340); }
       else if (act === "share") { Promise.resolve(N.share(id)).then((r) => { if (r && r !== "ok" && r !== "cancel") toast(r); else if (r === "ok") closeSheet(); }).catch(() => toast("ما قدرت أفتح المشاركة")); }
       else if (act === "del") deleteSheet(it);
+      else if (act === "get") { closeSheet(); getToPhone(id); }
+      else if (act === "pcplay") { closeSheet(); N.remote(JSON.stringify({ cmd: "playId", id: it.pcId || -id })); toast("بدأت تشتغل على الكمبيوتر"); }
     };
   }
   function toggleInList(lid, id) {
@@ -398,7 +456,7 @@
     saveData();
   }
   function deleteSheet(it) {
-    openSheet(`<h3>أحذف «${esc(it.title)}»؟</h3><p>ينحذف الملف من الجهاز، وما يرجع إلا لو حمّلته مرة ثانية.</p><button class="solid pr" id="delOk">احذف</button><button class="soft pr" data-x>لا، خلّه</button>`);
+    openSheet(`<h3>أحذف «${esc(it.title)}»؟</h3><p>${it.loc === "ok" ? "تنحذف من جوالك وتبقى في كمبيوترك، وتقدر تنزلها مرة ثانية متى ما بغيت." : "ينحذف الملف من الجهاز، وما يرجع إلا لو حمّلته مرة ثانية."}</p><button class="solid pr" id="delOk">احذف</button><button class="soft pr" data-x>لا، خلّه</button>`);
     $("#delOk").onclick = () => {
       closeSheet();
       if (S.mode === "video" && S.cur && S.cur.id === it.id) stopVideo();
@@ -655,6 +713,8 @@
   })();
 
   // favourites + add to list in the player
+  // the heart's sparks: eight small gold dots that fly out once when a song is added
+  (() => { const b = $("#pFav"); if (b && !b.querySelector(".sp8")) b.insertAdjacentHTML("beforeend", `<i class="ring"></i><i class="sp8">${"<i></i>".repeat(8)}</i>`); })();
   function syncFav() {
     const b = $("#pFav"); if (!S.cur) return;
     const on = isFav(S.cur.id);
@@ -663,11 +723,26 @@
   $("#pFav").addEventListener("click", () => {
     if (!S.cur) return;
     const on = !isFav(S.cur.id); setFav(S.cur.id, on);
-    const b = $("#pFav"); b.classList.remove("hit"); void b.offsetWidth; b.classList.add("hit");
+    const b = $("#pFav"); b.classList.remove("hit", "burst"); void b.offsetWidth; b.classList.add(on ? "burst" : "hit");
     if (on) buzz();
     refreshHearts();
   });
   $("#pAdd").addEventListener("click", () => { if (S.cur) addSheet(S.cur.id); });
+  // two quick taps on the cover add the song to the favourites, with a big heart over the cover
+  (() => {
+    const c = $("#pCover"); let t0 = 0, x0 = 0, y0 = 0, dn = { x: 0, y: 0 };
+    c.addEventListener("pointerdown", (e) => { dn = { x: e.clientX, y: e.clientY }; });
+    c.addEventListener("pointerup", (e) => {
+      if (!S.cur || S.cur.kind === "video" || Math.hypot(e.clientX - dn.x, e.clientY - dn.y) > 10) { t0 = 0; return; }
+      const now = performance.now();
+      if (now - t0 < 320 && Math.hypot(e.clientX - x0, e.clientY - y0) < 50) {
+        t0 = 0;
+        if (!isFav(S.cur.id)) $("#pFav").click(); else buzz();
+        const h = document.createElement("span"); h.className = "bigheart"; h.innerHTML = icon("heart");
+        c.appendChild(h); h.addEventListener("animationend", () => h.remove()); setTimeout(() => h.remove(), 4000);
+      } else { t0 = now; x0 = e.clientX; y0 = e.clientY; }
+    });
+  })();
   function addSheet(id) {
     const it = byId(id);
     openSheet(`<h3>أضف «${esc(it.title)}» إلى</h3>
@@ -893,7 +968,7 @@
   }
 
   // ---------- studio ----------
-  const PLAIN = { speed: 1, pitch: 0, reverb: 0, bass: 0, treble: 0, eightD: 0, lofi: 0, linked: false };
+  const PLAIN = { speed: 1, pitch: 0, reverb: 0, bass: 0, treble: 0, eightD: 0, lofi: 0, linked: false, room: "hall" };
   const BUILT = [
     { id: "orig", name: "الأصلي", v: { ...PLAIN } },
     { id: "slow", name: "بطيء وصدى", v: { speed: 0.85, pitch: -2.8, reverb: 40, bass: 3, treble: -2, eightD: 0, lofi: 0, linked: true } },
@@ -904,18 +979,41 @@
   ];
   const isPlain = (v) => !v || ["speed", "pitch", "reverb", "bass", "treble", "eightD", "lofi"].every((k) => Math.abs((v[k] ?? PLAIN[k]) - PLAIN[k]) < 0.001);
   const toNative = (v) => ({ speed: v.speed, pitch: v.linked ? 12 * Math.log2(v.speed) : v.pitch, bass: v.bass, treble: v.treble,
-    reverb: v.reverb <= 0 ? 0 : v.reverb < 34 ? 1 : v.reverb < 67 ? 2 : 3, lofi: v.lofi > 0, eightD: v.eightD > 0 });
+    reverb: v.reverb <= 0 ? 0 : v.reverb < 34 ? 1 : v.reverb < 67 ? 2 : 3, reverbPct: Math.max(0, v.reverb || 0), room: v.room || "hall",
+    lofi: v.lofi > 0, lofiPct: Math.max(0, v.lofi || 0), eightD: v.eightD > 0 });
   // base: the user's own setting this song's sound started from, so it can be updated, renamed or deleted from here
   let stu = { v: { ...PLAIN }, ab: false, preset: "orig", base: "" };
   const mineP = (id) => D.presets.find((x) => x.id === id);
   function applySongFx(it) {
     const v = it.kind === "audio" ? D.fx[it.id] : null;
     stu = { v: { ...PLAIN, ...(v || {}) }, ab: false, preset: v ? (v.preset || "") : "orig", base: v && mineP(v.base || v.preset) ? (v.base || v.preset) : "" };
-    pushFx();
+    pushFx(true);
   }
-  function pushFx() {
-    if (S.mode === "video") { video.playbackRate = stu.ab ? 1 : stu.v.speed; video.preservesPitch = !stu.v.linked; return; }
-    if (has("fx")) N.fx(JSON.stringify(toNative(stu.ab ? PLAIN : stu.v)));
+  // the slider's mark follows the finger at once; the sound glides after it, quick when the drag is quick and gentle when it is slow
+  const GL = { snd: null, raf: 0, t: 0, sent: 0, tau: 70 };
+  const GLK = ["speed", "pitch", "reverb", "bass", "treble", "eightD", "lofi"];
+  function sendFx(v) {
+    if (S.mode === "video") { video.playbackRate = v.speed; video.preservesPitch = !v.linked; return; }
+    if (has("fx")) N.fx(JSON.stringify(toNative(v)));
+  }
+  function glideStep(ts) {
+    GL.raf = 0;
+    const tgt = stu.ab ? PLAIN : stu.v, dt = Math.min(80, ts - (GL.t || ts)); GL.t = ts;
+    const a = 1 - Math.exp(-dt / GL.tau);
+    let moving = false;
+    for (const k of GLK) {
+      const to = +(tgt[k] ?? PLAIN[k]), d = to - GL.snd[k];
+      if (Math.abs(d) < (k === "speed" ? 0.0005 : 0.01)) GL.snd[k] = to; else { GL.snd[k] += d * a; moving = true; }
+    }
+    GL.snd.linked = !!tgt.linked; GL.snd.room = tgt.room || "hall";
+    // the phone's player takes a new setting about 30 times a second at most; the web players every frame
+    if (N.ios || N.win || ts - GL.sent > 32 || !moving) { GL.sent = ts; sendFx(GL.snd); }
+    if (moving) GL.raf = requestAnimationFrame(glideStep); else GL.t = 0;
+  }
+  function pushFx(now) {
+    const tgt = stu.ab ? PLAIN : stu.v;
+    if (!GL.snd || now === true) { GL.snd = { ...PLAIN, ...tgt }; cancelAnimationFrame(GL.raf); GL.raf = 0; GL.t = 0; sendFx(GL.snd); }
+    else if (!GL.raf) GL.raf = requestAnimationFrame(glideStep);
     updateFxBadge();
   }
   // a studio copy's title ends with its label, like "(بطيء ٠٫٨٩×)": read it back to get the original title and how much it was slowed
@@ -955,7 +1053,7 @@
   const ROWS = [
     ["speed", "السرعة", 0.5, 1.5, 0.01, 1, (x) => x.toFixed(2) + "×"],
     ["pitch", "الطبقة", -12, 12, 0.1, 0, (x) => (x > 0 ? "+" : "") + x.toFixed(1) + " st"],
-    ["reverb", "الصدى", 0, 100, 1, 0, (x) => Math.round(x) + "%"],
+    ["reverb", "الريڤيرب", 0, 100, 1, 0, (x) => x ? Math.round(x) + "%" : "مطفي"],
     ["bass", "الجهير", -12, 12, 1, 0, (x) => (x > 0 ? "+" : "") + Math.round(x) + " dB"],
     ["treble", "الحدة", -12, 12, 1, 0, (x) => (x > 0 ? "+" : "") + Math.round(x) + " dB"],
     ["eightD", "الدوران 8D", 0, 100, 1, 0, (x) => x ? Math.round(x) + "%" : "مطفي"],
@@ -974,25 +1072,82 @@
     $("#sRows").innerHTML = ROWS.map(([k, label, a, b, st, z, f]) => {
       let x = k === "pitch" && v.linked ? 12 * Math.log2(v.speed) : v[k];
       const pc = (y) => ((y - a) / (b - a)) * 100, p = pc(x), zp = pc(z), on = Math.abs(x - z) > 0.001, lock = k === "pitch" && v.linked;
-      return `<div class="slr${on ? " on" : ""}${lock ? " lock" : ""}"><div class="lb"><span>${lock ? "الطبقة (مربوطة بالسرعة)" : label}</span><b>${f(x)}</b></div>
+      const rooms = k === "reverb" ? `<div class="rooms${on ? " on" : ""}">${ROOMS.map(([r, n]) => `<button class="pr${(v.room || "hall") === r ? " on" : ""}" data-room="${r}">${n}</button>`).join("")}</div>` : "";
+      return `<div class="slr${on ? " on" : ""}${lock ? " lock" : ""}" data-row="${k}"><div class="sl-h"><span>${lock ? "الطبقة (مربوطة بالسرعة)" : label}</span><b>${f(x)}</b></div>
         <div class="rng"><span class="tk"></span><span class="fl" style="left:${Math.min(p, zp)}%;width:${Math.abs(p - zp)}%"></span><span class="z" style="left:${zp}%"></span><span class="mk" style="left:${p}%"></span>
-        <input type="range" min="${a}" max="${b}" step="${st}" value="${x}" data-k="${k}" aria-label="${label}"${lock ? " disabled" : ""}></div></div>`;
+        <input type="range" min="${a}" max="${b}" step="${st}" value="${x}" data-k="${k}" aria-label="${label}"${lock ? " disabled" : ""}></div>${rooms}</div>`;
     }).join("");
   }
+  const ROOMS = [["room", "غرفة"], ["hall", "قاعة"], ["stage", "مسرح كبير"]];
   let fxT = 0;
-  $("#sRows").addEventListener("input", (e) => {
-    const k = e.target.dataset.k; if (!k) return;
-    let x = +e.target.value;
-    if (k === "speed" && Math.abs(x - 1) < 0.03) x = 1;
-    if (k !== "speed" && Math.abs(x) < (k === "pitch" ? 0.25 : 1.5)) x = 0;
+  function setRow(k, x, snap) {
+    const row = $(`#sRows .slr[data-row="${k}"]`), def = ROWS.find((r) => r[0] === k); if (!row || !def) return;
+    x = Math.max(def[2], Math.min(def[3], Math.round(x / def[4]) * def[4]));
+    // a small pull toward the normal value, so it is easy to land on
+    if (snap !== false) { if (k === "speed" && Math.abs(x - 1) < 0.02) x = 1; if (k !== "speed" && Math.abs(x) < (k === "pitch" ? 0.2 : 1.2)) x = 0; }
+    if (stu.v[k] === x && !stu.ab) return;
     stu.v[k] = x; stu.ab = false; stu.preset = ""; renderMineBar();
-    const row = e.target.closest(".slr"), def = ROWS.find((r) => r[0] === k);
+    $("#sAB").textContent = "تسمع: المعدّل"; $("#sAB").classList.remove("on");
     const pc = (y) => ((y - def[2]) / (def[3] - def[2])) * 100, p = pc(x), zp = pc(def[5]);
     $(".mk", row).style.left = p + "%"; $(".fl", row).style.left = Math.min(p, zp) + "%"; $(".fl", row).style.width = Math.abs(p - zp) + "%";
-    $(".lb b", row).textContent = def[6](x); row.classList.toggle("on", Math.abs(x - def[5]) > 0.001);
-    if (k === "speed" && stu.v.linked) renderStudioSoon();
-    clearTimeout(fxT); fxT = setTimeout(() => { saveSongFx(); pushFx(); }, 120);
+    $(".sl-h b", row).textContent = def[6](x); row.classList.toggle("on", Math.abs(x - def[5]) > 0.001);
+    const rm = $(".rooms", row); if (rm) rm.classList.toggle("on", x > 0);
+    $("input", row).value = x;
+    if (k === "speed" && stu.v.linked) {
+      const pr = $('#sRows .slr[data-row="pitch"]'), pd = ROWS.find((r) => r[0] === "pitch"), y = 12 * Math.log2(x);
+      if (pr) { const q = ((y - pd[2]) / (pd[3] - pd[2])) * 100, qz = ((0 - pd[2]) / (pd[3] - pd[2])) * 100;
+        $(".mk", pr).style.left = q + "%"; $(".fl", pr).style.left = Math.min(q, qz) + "%"; $(".fl", pr).style.width = Math.abs(q - qz) + "%";
+        $(".sl-h b", pr).textContent = pd[6](y); pr.classList.toggle("on", Math.abs(y) > 0.001); }
+    }
+    pushFx();
+    clearTimeout(fxT); fxT = setTimeout(saveSongFx, 250);
+  }
+  $("#sRows").addEventListener("input", (e) => { const k = e.target.dataset.k; if (k) setRow(k, +e.target.value); });
+  $("#sRows").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-room]"); if (!b) return;
+    stu.v.room = b.dataset.room; stu.ab = false; stu.preset = ""; renderMineBar();
+    $$("#sRows [data-room]").forEach((x) => x.classList.toggle("on", x === b));
+    if (!stu.v.reverb) setRow("reverb", 30); else { pushFx(); saveSongFx(); }
   });
+  // the finger moves the value by how far it slides (it never jumps to where it lands), and two quick taps put it back to normal
+  (() => {
+    let d = null, lastUp = { k: "", t: 0, x: 0 };
+    const box = $("#sRows");
+    box.addEventListener("pointerdown", (e) => {
+      const rng = e.target.closest(".rng"); if (!rng || e.button > 0) return;
+      const row = rng.closest(".slr"), k = row.dataset.row, def = ROWS.find((r) => r[0] === k);
+      if (!def || row.classList.contains("lock")) return;
+      const now = performance.now();
+      if (lastUp.k === k && now - lastUp.t < 330 && Math.abs(e.clientX - lastUp.x) < 40) {
+        lastUp = { k: "", t: 0, x: 0 };
+        row.classList.remove("reset"); void row.offsetWidth; row.classList.add("reset");
+        GL.tau = 140; setRow(k, def[5], false); setTimeout(() => { GL.tau = 70; }, 500); buzz();
+        d = null; return;
+      }
+      d = { k, def, row, rng, id: e.pointerId, x0: e.clientX, y0: e.clientY, v0: +(stu.v[k] ?? def[5]), w: rng.getBoundingClientRect().width, go: e.pointerType !== "touch", moved: false };
+      if (d.go) { try { rng.setPointerCapture(e.pointerId); } catch (_) {} row.classList.add("drag"); }
+    });
+    box.addEventListener("pointermove", (e) => {
+      if (!d || e.pointerId !== d.id) return;
+      const dx = e.clientX - d.x0, dy = e.clientY - d.y0;
+      if (!d.go) {
+        if (Math.abs(dy) > 8 && Math.abs(dy) > Math.abs(dx)) { d = null; return; }
+        if (Math.abs(dx) < 4) return;
+        d.go = true; d.x0 = e.clientX; d.row.classList.add("drag"); try { d.rng.setPointerCapture(e.pointerId); } catch (_) {}
+        return;
+      }
+      e.preventDefault(); d.moved = true;
+      setRow(d.k, d.v0 + ((e.clientX - d.x0) / d.w) * (d.def[3] - d.def[2]));
+    });
+    const up = (e) => {
+      if (!d || e.pointerId !== d.id) return;
+      d.row.classList.remove("drag");
+      lastUp = d.moved ? { k: "", t: 0, x: 0 } : { k: d.k, t: performance.now(), x: e.clientX };
+      if (d.moved) saveSongFx();
+      d = null;
+    };
+    box.addEventListener("pointerup", up); box.addEventListener("pointercancel", up);
+  })();
   let rsT = 0; const renderStudioSoon = () => { clearTimeout(rsT); rsT = setTimeout(renderStudio, 250); };
   $("#sRows").addEventListener("change", () => { $$("#sPresets button.on").forEach((b) => b.classList.remove("on")); });
   function saveSongFx() {
@@ -1007,7 +1162,7 @@
     const o = [];
     if (Math.abs(v.speed - 1) > 0.001) o.push(AR(v.speed.toFixed(2).replace(".", "٫")) + "×");
     if (!v.linked && Math.abs(v.pitch) > 0.05) o.push("طبقة " + (v.pitch > 0 ? "+" : "") + AR(v.pitch.toFixed(1).replace(".", "٫")));
-    if (v.reverb) o.push("صدى " + AR(Math.round(v.reverb)) + "٪");
+    if (v.reverb) o.push("ريڤيرب " + AR(Math.round(v.reverb)) + "٪");
     if (v.bass) o.push("جهير " + (v.bass > 0 ? "+" : "") + AR(Math.round(v.bass)));
     if (v.treble) o.push("حدة " + (v.treble > 0 ? "+" : "") + AR(Math.round(v.treble)));
     if (v.eightD) o.push("8D " + AR(Math.round(v.eightD)) + "٪");
@@ -1187,7 +1342,7 @@
         return;
       }
       box.innerHTML = `<div class="empty lnone"><span class="lic">${icon("lyrics")}</span><b>ما لقيت كلمات لهذي الأغنية</b><span class="ls">${can ? "دوّر عليها واختر الصحيحة، وتنطبق على الأغنية على طول" : "تقدر تلصقها بنفسك، وإذا فيها توقيت تمشي مع الصوت"}</span>
-        <div class="lbtns">${can ? `<button class="lb g pr" id="lFind2">${icon("search")}حمّل الكلمات</button>` : ""}<button class="lb${can ? "" : " g"} pr" id="lPaste">${icon("paste")}${can ? "الصقها بنفسك" : "الصق الكلمات"}</button></div></div>`;
+        <div class="lbtns">${can ? `<button class="lbt g pr" id="lFind2">${icon("search")}حمّل الكلمات</button>` : ""}<button class="lbt${can ? "" : " g"} pr" id="lPaste">${icon("paste")}${can ? "الصقها بنفسك" : "الصق الكلمات"}</button></div></div>`;
       $("#lPaste").onclick = pasteLyrics;
       if (can) $("#lFind2").onclick = () => findLyrics();
     }
@@ -1399,8 +1554,10 @@
   // songs mode lists songs, video mode lists videos
   function runSearch(v) {
     stopPreview();
-    pane = { type: "s", q: v, kind, loading: true, shown: 6 }; renderPane();
-    if (has("searchKind")) N.searchKind(v, kind); else N.search(v);
+    const mix = kind === "audio" && has("searchKind");
+    pane = { type: "s", q: v, kind, loading: true, shown: mix ? 5 : 6, mix, vids: null, vLoading: mix, vShown: 5 }; renderPane();
+    if (has("searchKind")) { N.searchKind(v, kind); if (mix) setTimeout(() => { if (pane && pane.q === v && pane.mix) N.searchKind(v, "video"); }, 50); }
+    else N.search(v);
   }
   // a 30-second taste of a result before downloading it
   var PV = null;
@@ -1439,12 +1596,18 @@
     el.className = "dpane";
     if (pane.type === "s") {
       const its = pane.items || [], vid = pane.kind === "video", canPv = has("preview");
-      if (!pane.loading && !pane.error && its.length) el.className = "dpane rsl";
-      el.innerHTML = `<div class="ph"><b>${pane.loading ? "" : pane.error ? "" : `${has("searchKind") ? (vid ? "فيديوهات" : "أغاني") : "نتايج"} «${esc(pane.q)}»`}</b>${closeBtn}</div>` + (pane.loading ? wait(vid ? "أدوّر على فيديوهات في يوتيوب…" : "أدوّر على أغاني في يوتيوب…") : pane.error ? `<div class="bad">${esc(pane.error)}</div>`
-        : !its.length ? `<div class="bad">ما لقيت شي بهالاسم. جرّب كلمات ثانية</div>`
-        : its.slice(0, pane.shown).map((r, i) => `<div class="rs pr${vid ? " v" : ""}" data-ri="${i}" role="button" tabindex="0"><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}">${r.duration ? `<i>${AR(fmt(r.duration))}</i>` : ""}</span><span class="tx"><b>${esc(r.title)}</b><span>${esc(r.artist || "")}</span></span>${canPv ? `<button class="pv pr" data-pv="${esc(r.url)}" data-pd="${r.duration || 0}" aria-label="اسمع ٣٠ ثانية">${icon("play")}</button>` : `<span class="chev">‹</span>`}</div>`).join("")
-          + (its.length > pane.shown ? `<button class="more pr" data-pmore>نتايج أكثر</button>` : "")
-          + (canPv && its.length ? `<div class="pvnote">${icon("play")}اضغط على التشغيل تسمع ٣٠ ثانية قبل التحميل</div>` : ""));
+      const row = (r, i, at, v) => `<div class="rs pr${v ? " v" : ""}" ${at}="${i}" role="button" tabindex="0"><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}">${r.duration ? `<i>${AR(fmt(r.duration))}</i>` : ""}</span><span class="tx"><b>${esc(r.title)}</b><span>${esc(r.artist || "")}</span></span>${canPv ? `<button class="pv pr" data-pv="${esc(r.url)}" data-pd="${r.duration || 0}" aria-label="اسمع ٣٠ ثانية">${icon("play")}</button>` : `<span class="chev">‹</span>`}</div>`;
+      if (!pane.loading && !pane.error && (its.length || (pane.vids && pane.vids.length))) el.className = "dpane rsl";
+      const songs = pane.loading ? wait(vid ? "أدوّر على فيديوهات في يوتيوب…" : "أدوّر على أغاني في يوتيوب ميوزك…") : pane.error ? `<div class="bad">${esc(pane.error)}</div>`
+        : !its.length ? `<div class="bad">${pane.mix ? "ما لقيت أغنية بهالاسم في يوتيوب ميوزك، شوف الفيديوهات تحت" : "ما لقيت شي بهالاسم. جرّب كلمات ثانية"}</div>`
+        : its.slice(0, pane.shown).map((r, i) => row(r, i, "data-ri", vid)).join("")
+          + (its.length > pane.shown ? `<button class="more pr" data-pmore>${pane.mix ? "أغاني أكثر" : "نتايج أكثر"}</button>` : "");
+      const vs = pane.vids || [];
+      const vids = !pane.mix ? "" : `<div class="ph2"><b>فيديوهات قريبة</b><span>يتحمّل منها الصوت بس</span></div>` + (pane.vLoading ? wait("أدوّر على فيديوهات قريبة…")
+        : !vs.length ? `<div class="bad">ما فيه فيديوهات قريبة</div>`
+        : vs.slice(0, pane.vShown).map((r, i) => row(r, i, "data-vi", true)).join("") + (vs.length > pane.vShown ? `<button class="more pr" data-vmore>فيديوهات أكثر</button>` : ""));
+      el.innerHTML = `<div class="ph"><b>${pane.loading ? "" : pane.error ? "" : `${has("searchKind") ? (vid ? "فيديوهات" : "أغاني") : "نتايج"} «${esc(pane.q)}»`}</b>${closeBtn}</div>` + songs + vids
+        + (canPv && (its.length || vs.length) && !pane.loading ? `<div class="pvnote">${icon("play")}اضغط على التشغيل تسمع ٣٠ ثانية قبل التحميل</div>` : "");
       paintPreview();
       return;
     }
@@ -1482,14 +1645,21 @@
       if (PV && PV.url === pv.dataset.pv) { stopPreview(); return; }
       PV = { url: pv.dataset.pv, state: "loading" }; paintPreview(); N.preview(pv.dataset.pv, +pv.dataset.pd || 0); return;
     }
-    if (t.closest("[data-pmore]")) { pane.shown += 6; renderPane(); return; }
+    if (t.closest("[data-pmore]")) { pane.shown += pane.mix ? 5 : 6; renderPane(); return; }
+    if (t.closest("[data-vmore]")) { pane.vShown += 5; renderPane(); return; }
+    const vr = t.closest("[data-vi]"); if (vr) { const it = pane.vids[+vr.dataset.vi]; openFormats(it.url, it); return; }
     if (t.closest("[data-pback]")) { pane = pane.back; renderPane(); return; }
     if (t.closest("[data-pmore]")) return;
     const r = t.closest("[data-ri]"); if (r) { const it = pane.items[+r.dataset.ri]; openFormats(it.url, it); return; }
     const q = t.closest("[data-qi]"); if (q) { pane.pick = +q.dataset.qi; renderQ(); return; }
     if (t.closest("[data-qgo]")) { const o = qOptions()[pane.pick]; begin(pane.url, o, (pane.f && pane.f.title) || (pane.item && pane.item.title)); }
   });
-  function onSearch(d) { if (!pane || pane.type !== "s" || d.q !== pane.q || (d.kind && d.kind !== pane.kind)) return; pane.loading = false; pane.error = d.error || null; pane.items = d.items || []; renderPane(); }
+  function onSearch(d) {
+    if (!pane || pane.type !== "s" || d.q !== pane.q) return;
+    if (pane.mix && d.kind === "video") { pane.vLoading = false; pane.vids = d.error ? [] : (d.items || []); renderPane(); return; }
+    if (d.kind && d.kind !== pane.kind) return;
+    pane.loading = false; pane.error = d.error || null; pane.items = d.items || []; renderPane();
+  }
   function onFormats(d) { if (!pane || pane.type !== "q" || d.url !== pane.url) return; pane.loading = false; pane.f = d; renderQ(); }
   function begin(url, o, title) {
     if (S.settings.askEach && has("pickSaveFolder") && (has("downloadWith") || has("downloadTo"))) { pending = { url, o, title }; N.pickSaveFolder("once"); return; }
@@ -1582,6 +1752,137 @@
     if (S.tab === "set") renderSettings();
   }
 
+  // ---------- remote for the computer ----------
+  const RM = { st: null, at: 0, poll: 0, tick: 0, pane: "", busy: 0, volDrag: false };
+  function openRemote() {
+    if (!has("remoteState")) return;
+    RM.st = null; RM.pane = "";
+    openSheet(`<div class="rm" id="rmBox"><h3>${icon("pc")}يشتغل على الكمبيوتر</h3><p class="sub" id="rmSub">أتأكد من كمبيوترك…</p><div id="rmBody"><div class="rmwait"></div></div></div>`);
+    $("#sheet").onclick = rmClick;
+    N.remoteState();
+    clearInterval(RM.poll); clearInterval(RM.tick);
+    RM.poll = setInterval(() => { if (!rmOpen()) return rmStop(); if (!document.hidden && Date.now() - RM.busy > 900) N.remoteState(); }, 1000);
+    RM.tick = setInterval(() => { if (!rmOpen()) return rmStop(); rmTime(); }, 250);
+  }
+  const rmOpen = () => sheetOn && !!$("#rmBox");
+  function rmStop() { clearInterval(RM.poll); clearInterval(RM.tick); RM.poll = RM.tick = 0; }
+  const rmPos = () => { const st = RM.st; if (!st) return 0; const p = st.pos + (st.playing ? (Date.now() - RM.at) / 1000 * ((st.fx && st.fx.speed) || 1) : 0); return Math.min(st.dur || p, p); };
+  function rmSend(cmd, extra) {
+    RM.busy = Date.now();
+    N.remote(JSON.stringify({ cmd, ...(extra || {}) }));
+  }
+  function onRemoteState(d) {
+    if (!rmOpen()) return;
+    if (d.ok === false && d.error) { $("#rmSub").textContent = d.error; return; }
+    const st = d.state;
+    const pc = has("pcState") ? J(N.pcState(), {}) : {};
+    if (!st || st.id == null) {
+      RM.st = null;
+      $("#rmSub").textContent = pc.name || "كمبيوترك";
+      $("#rmBody").innerHTML = `<div class="empty"><b>ما فيه شي يشتغل</b>${d.state === null || !d.ok ? "افتح نَغَم لايت في الكمبيوتر وشغّل أغنية، وتقدر تتحكم فيها من هنا." : "شغّل أغنية في الكمبيوتر وتطلع هنا."}</div>`;
+      return;
+    }
+    const prev = RM.st;
+    RM.st = st; RM.at = Date.now();
+    $("#rmSub").textContent = `${pc.name || "كمبيوترك"} · نَغَم لايت`;
+    if (!prev || prev.id !== st.id || !$("#rmNp")) rmRender(); else rmUpdate();
+  }
+  // a song the phone knows, so the cover and the hand-off can find it
+  const rmItem = (pid) => S.items.find((i) => i.id === -pid || i.pcId === pid);
+  function rmRender() {
+    const st = RM.st, it = rmItem(st.id) || { title: st.title, artist: st.artist };
+    $("#rmBody").innerHTML = `
+      <div class="np" id="rmNp"><span class="cv" style="${artStyle(it)}">${artInner(it)}</span><span class="tx"><b class="t" dir="auto">${esc(st.title || "")}</b><span class="t" dir="auto">${esc(st.artist || "غير معروف")}</span><em id="rmFx"${st.fxName ? "" : " hidden"}>${esc(st.fxName || "")}</em></span></div>
+      <div class="sk" id="rmSk" dir="ltr"><i id="rmFill"></i></div><div class="tm" dir="ltr"><span id="rmCur">0:00</span><span id="rmLeft">0:00</span></div>
+      <div class="ct" dir="ltr"><button class="pr" data-r="prev" aria-label="السابق">${icon("prev")}</button><button class="pr" data-r="b10" aria-label="رجّع ١٠ ثواني">${icon("back10")}</button>
+        <button class="pp pr" data-r="toggle" id="rmPP" aria-label="تشغيل">${icon("play")}</button><button class="pr" data-r="f10" aria-label="قدّم ١٠ ثواني">${icon("fwd10")}</button><button class="pr" data-r="next" aria-label="التالي">${icon("next")}</button></div>
+      <div class="vol" dir="ltr"><span>${icon("music")}</span><input type="range" id="rmVol" min="0" max="100" step="1" aria-label="مستوى الصوت في الكمبيوتر"><span id="rmVolT"></span></div>
+      <div class="acts"><button class="pr" data-r="q">${icon("queue")}الطابور</button><button class="pr" data-r="stu">${icon("studio")}الاستوديو</button>${rmItem(st.id) ? `<button class="pr" data-r="here">${icon("phone")}${DESK ? "كمّلها هنا" : "كمّلها على الجوال"}</button>` : ""}</div>
+      <div id="rmPane"></div>`;
+    const v = $("#rmVol");
+    v.addEventListener("pointerdown", () => { RM.volDrag = true; });
+    v.addEventListener("input", () => { rmVolPaint(+v.value); });
+    v.addEventListener("change", () => { RM.volDrag = false; RM.st.vol = +v.value / 100; rmSend("vol", { v: +v.value / 100 }); });
+    rmUpdate();
+    if (RM.pane) rmPane(RM.pane, true);
+  }
+  function rmVolPaint(p) { const v = $("#rmVol"); if (!v) return; v.style.setProperty("--v", p + "%"); $("#rmVolT").textContent = AR(Math.round(p)) + "٪"; }
+  function rmUpdate() {
+    const st = RM.st; if (!st) return;
+    const pp = $("#rmPP"); if (pp) { pp.innerHTML = icon(st.playing ? "pause" : "play"); pp.setAttribute("aria-label", st.playing ? "إيقاف مؤقت" : "تشغيل"); }
+    const fx = $("#rmFx"); if (fx) { fx.hidden = !st.fxName; fx.textContent = st.fxName || ""; }
+    const v = $("#rmVol"); if (v && !RM.volDrag) { const p = Math.round((st.vol ?? 1) * 100); v.value = p; rmVolPaint(p); }
+    rmTime();
+    if (RM.pane === "q") rmPane("q", true);
+  }
+  function rmTime() {
+    const st = RM.st; if (!st || !$("#rmFill")) return;
+    const p = rmPos(), d = st.dur || 0;
+    $("#rmFill").style.width = (d ? Math.min(100, p / d * 100) : 0) + "%";
+    $("#rmCur").textContent = fmt(p); $("#rmLeft").textContent = "-" + fmt(Math.max(0, d - p));
+  }
+  function rmPane(k, keep) {
+    const box = $("#rmPane"); if (!box) return;
+    if (!keep && RM.pane === k) { RM.pane = ""; box.innerHTML = ""; $$("#rmBox .acts button").forEach((b) => b.classList.remove("on")); return; }
+    RM.pane = k;
+    $$("#rmBox .acts button").forEach((b) => b.classList.toggle("on", b.dataset.r === k));
+    const st = RM.st;
+    if (k === "q") {
+      const q = (st.queue || []).filter((x) => x.i >= st.index);
+      box.innerHTML = q.length ? `<div class="rq">${q.map((x) => `<button class="pr${x.i === st.index ? " cur" : ""}" data-jump="${x.i}"><b class="t" dir="auto">${esc(x.title)}</b><span class="t" dir="auto">${esc(x.artist || "")}</span></button>`).join("")}</div>` : `<p class="rmn">الطابور فاضي.</p>`;
+    } else if (k === "stu") {
+      const all = [...BUILT, ...D.presets];
+      box.innerHTML = `<div class="rp">${all.map((p) => `<button class="pr${st.fxName === p.name || (p.id === "orig" && !st.fxName) ? " on" : ""}" data-pre="${esc(p.id)}">${esc(p.name)}</button>`).join("")}</div><p class="rmn">يتطبق على الأغنية اللي تشتغل في الكمبيوتر.</p>`;
+    }
+  }
+  function rmClick(e) {
+    const st = RM.st;
+    const j = e.target.closest("[data-jump]");
+    if (j && st) { rmSend("jump", { i: +j.dataset.jump }); buzz(); return; }
+    const pre = e.target.closest("[data-pre]");
+    if (pre && st) {
+      const p = [...BUILT, ...D.presets].find((x) => x.id === pre.dataset.pre); if (!p) return;
+      rmSend("fx", { fx: { ...PLAIN, ...(p.v || {}) }, name: p.id === "orig" ? "" : p.name });
+      $$("#rmPane [data-pre]").forEach((b) => b.classList.toggle("on", b === pre)); buzz(); return;
+    }
+    const sk = e.target.closest("#rmSk");
+    if (sk && st && st.dur) {
+      const r = sk.getBoundingClientRect(), t = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * st.dur;
+      st.pos = t; RM.at = Date.now(); rmTime(); rmSend("seek", { t }); return;
+    }
+    const b = e.target.closest("[data-r]"); if (!b || !st) return;
+    const r = b.dataset.r;
+    if (r === "toggle") { st.pos = rmPos(); RM.at = Date.now(); st.playing = !st.playing; rmUpdate(); rmSend("toggle"); }
+    else if (r === "prev" || r === "next") rmSend(r);
+    else if (r === "b10" || r === "f10") { const d = r === "b10" ? -10 : 10; st.pos = Math.max(0, rmPos() + d); RM.at = Date.now(); rmTime(); rmSend("skip", { d }); }
+    else if (r === "q" || r === "stu") rmPane(r);
+    else if (r === "here") {
+      const it = rmItem(st.id); if (!it) return;
+      const at = rmPos();
+      rmSend("pause"); closeSheet(); rmStop();
+      const q = it.kind === "video" ? [it.id] : [it.id];
+      startQueue(q, it.id, "من الكمبيوتر");
+      N.seek(at);
+      if (st.fxName && D.fx[it.id] == null) toast("كمّلتها على جوالك. التعديل الصوتي اللي في الكمبيوتر ما ينتقل، تقدر تختاره من الاستوديو", 4500);
+      else toast("كمّلتها على جوالك");
+    }
+    buzz();
+  }
+  // the computer side: the phone asked for a song from this library, or a studio setting for the song playing
+  function onRemoteCmd(d) {
+    if (d.cmd === "playId") {
+      const id = d.id | 0, it = byId(id); if (!it) return;
+      const q = it.kind === "video" ? [id] : S.items.filter((x) => x.kind !== "video").sort((a, b) => b.added - a.added).map((x) => x.id);
+      startQueue(q, id, "من الجوال");
+    } else if (d.cmd === "fx" && S.cur && S.cur.kind === "audio" && S.mode === "audio") {
+      const v = { ...PLAIN, ...(d.fx || {}) };
+      const p = d.name ? [...BUILT, ...D.presets].find((x) => x.name === d.name) : null;
+      stu = { v, ab: false, preset: p ? p.id : isPlain(v) ? "orig" : "", base: p && mineP(p.id) ? p.id : "" };
+      saveSongFx(); pushFx();
+      if ($("#studio").classList.contains("on")) renderStudio();
+    }
+  }
+
   // ---------- settings ----------
   const psw = (key, on, t, d) => `<button class="it" data-pref="${key}" role="switch" aria-checked="${!!on}"><span class="tx"><b>${t}</b><span>${d}</span></span><span class="sw${on ? " on" : ""}"></span></button>`;
   const sw = (key, on, t, d) => `<button class="it" data-sw="${key}" role="switch" aria-checked="${!!on}"><span class="tx"><b>${t}</b><span>${d}</span></span><span class="sw${on ? " on" : ""}"></span></button>`;
@@ -1607,7 +1908,7 @@
     if (has("pcState")) {
       const pc = J(N.pcState(), {});
       h += `<div class="grp"><h3>كمبيوترك</h3><div class="card">` + (pc.on
-        ? `<div class="it"><span class="fi">${icon("pc")}</span><span class="tx"><b>${esc(pc.name)}</b><span class="pcst${pc.online === false ? " off" : ""}">${pc.online === false ? "مو متصل الحين" : pc.online ? "متصل، والتحميل يصير عن طريقه" : "أتأكد من الاتصال…"}</span></span><button class="pill pr" id="pcOff">افصل</button></div>`
+        ? `<div class="it"><span class="fi">${icon("pc")}</span><span class="tx"><b>${esc(pc.name)}</b><span class="pcst${pc.online === false ? " off" : ""}">${pc.online === false ? "مو متصل الحين" : pc.online ? "متصل، والتحميل يصير عن طريقه" : "أتأكد من الاتصال…"}</span></span><button class="pill pr" id="pcOff">افصل</button></div>${has("remoteState") ? `<button class="it" id="rmOpen2"><span class="fi">${icon("play")}</span><span class="tx"><b>تحكم باللي يشتغل على الكمبيوتر</b><span>شغّل ووقّف، قدّم، غيّر الصوت والتعديل من جوالك</span></span></button>` : ""}`
         : `<button class="it" id="pcLink"><span class="fi">${icon("pc")}</span><span class="tx"><b>اربط كمبيوترك</b><span>تبحث وتحمّل من داخل نَغَم، وكمبيوترك يسوي التحميل</span></span></button>`)
         + `</div></div>`;
     }
@@ -1630,6 +1931,7 @@
   }
   $("#setBody").addEventListener("click", (e) => {
     if (e.target.closest("#pcLink")) { pcSheet(); return; }
+    if (e.target.closest("#rmOpen2")) { openRemote(); return; }
     if (e.target.closest("#pcOff")) { N.pcForget(); toast("فصلت كمبيوترك"); return; }
     const pf = e.target.closest("[data-pref]");
     if (pf) {
@@ -1666,6 +1968,8 @@
   // ---------- messages from the app ----------
   let importing = false;
   window.nagham = {
+    // what the computer tells the phone's remote about the song's sound, like "بطيء ٠٫٨٩×"
+    fxLabel() { return S.cur && S.cur.kind === "audio" && S.mode === "audio" && D.fx[S.cur.id] ? fxName({ ...PLAIN, ...D.fx[S.cur.id] }) : ""; },
     back() {
       if (sheetOn) { closeSheet(); return true; }
       if ($("#studio").classList.contains("on")) { $("#studio").classList.remove("on"); return true; }
@@ -1691,6 +1995,8 @@
       else if (name === "search") onSearch(data);
       else if (name === "preview") onPreview(data);
       else if (name === "pc") onPc(data);
+      else if (name === "pcget") onPcGet(data);
+      else if (name === "remote") { if (data.cmd) onRemoteCmd(data); else onRemoteState(data); }
       else if (name === "formats") onFormats(data);
       else if (name === "folder") {
         if (data.storage) S.folders = data.storage;
@@ -1729,7 +2035,7 @@
       <div class="c-a t" dir="auto">${esc(it.artist || "غير معروف")}</div>
       <div class="c-al t" dir="auto">${esc(it.album || "")}</div>
       <div class="c-q"><b${it.lossless ? ' class="ll"' : ""}>${esc(q)}</b></div>
-      <div class="c-d">${fmt(it.duration)}</div>
+      <div class="c-d">${locHtml(it)}<span>${fmt(it.duration)}</span></div>
       <button class="fav pr${isFav(it.id) ? " on" : ""}" data-fav="${it.id}" aria-label="${isFav(it.id) ? "شيل من المفضلة" : "أضف للمفضلة"}"><span>${icon("heart")}</span></button>
     </div>`;
   }
