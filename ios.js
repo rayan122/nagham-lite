@@ -1,7 +1,7 @@
 /* نَغَم لايت للآيفون · يقوم بدور التطبيق الأصلي داخل المتصفح: المكتبة والتشغيل والإضافة */
 (() => {
   "use strict";
-  const VERSION = "2.7";
+  const VERSION = "2.8";
   const DBN = "nagham-lite", ST = { items: "items", files: "files", covers: "covers" };
   const emit = (name, data) => setTimeout(() => window.nagham && window.nagham.event(name, data), 0);
   document.documentElement.classList.add("ios");

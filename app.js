@@ -1,7 +1,7 @@
 /* نَغَم لايت ٢ · الواجهة (أندرويد، ويندوز، آيفون) */
 (() => {
   "use strict";
-  const N = window.NaghamNative;
+  const N = window.NaghamWrap || window.NaghamNative;
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const has = (k) => typeof N[k] === "function";
@@ -473,7 +473,7 @@
   // ---------- sheets and overlays ----------
   let sheetOn = false;
   let sheetAt = 0;
-  function openSheet(html) { sheetAt = Date.now(); const s = $("#sheet"); s.innerHTML = `<div class="grab"></div>${html}`; s.onclick = null; s.scrollTop = 0; s.classList.add("on"); $("#scrim").classList.add("on"); sheetOn = true; }
+  function openSheet(html) { sheetAt = Date.now(); const s = $("#sheet"); s.classList.remove("rmfull"); s.innerHTML = `<div class="grab"></div>${html}`; s.onclick = null; s.scrollTop = 0; s.classList.add("on"); $("#scrim").classList.add("on"); sheetOn = true; }
   let camStop = null;
   function closeSheet() { if (camStop) camStop(); $("#sheet").classList.remove("on"); $("#scrim").classList.remove("on"); sheetOn = false; const a = document.activeElement; if (a && a.blur) a.blur(); }
   // the finger that held a long press lifts over the new scrim: that lift is not a tap to close
@@ -544,6 +544,7 @@
   const dur = () => S.mode === "video" ? (isFinite(video.duration) ? video.duration : S.cur?.duration || 0) : (S.ps.dur || S.cur?.duration || 0);
   const toggle = () => {
     if (!S.cur) return;
+    S.tapAt = Date.now();
     if (S.mode === "video") { video.paused ? video.play().catch(() => {}) : video.pause(); }
     else { if (S.ps.playing) { CLK.pos = clockAt(performance.now()); CLK.playing = false; } N.toggle(); S.ps.playing = !S.ps.playing; sync(); }
   };
@@ -588,7 +589,7 @@
     $$(".row.cur").forEach((r) => r.classList.remove("cur"));
     $$(`.row[data-id="${it.id}"]`).forEach((r) => r.classList.add("cur"));
     $("#pT").textContent = it.title; $("#pA").textContent = [it.artist || "غير معروف", it.album].filter(Boolean).join(" · ");
-    $("#pFrom").textContent = S.from;
+    $("#pFrom").textContent = S.from; syncCast();
     const cov = $("#pCover");
     if (it.kind === "video") {
       cov.className = "cover vid"; cov.removeAttribute("style"); cov.innerHTML = "";
@@ -605,7 +606,7 @@
     sync();
   }
 
-  let rafOn = false;
+  let rafOn = false, stillT = 0;
   function frame() {
     const go = !document.hidden && (lyrOn || playerOn) && S.cur && (!isPaused() || PK > 0.01);
     if (!go) { rafOn = false; return; }
@@ -616,7 +617,11 @@
   function wake() { if (!rafOn && !document.hidden && (lyrOn || playerOn) && S.cur && !isPaused()) { rafOn = true; requestAnimationFrame(frame); } }
   function sync() {
     const p = isPaused();
-    document.body.classList.toggle("still", (p && !(S.mode === "audio" && S.ps.loading)) || document.hidden);
+    // the cover shrinks only on a real pause: while one song hands over to the next, Android reports "stopped" for a moment,
+    // and that used to make the big player shrink and grow back in a blink
+    const still = (p && !(S.mode === "audio" && S.ps.loading)) || document.hidden;
+    if (!still || document.hidden || Date.now() - (S.tapAt || 0) < 400) { clearTimeout(stillT); stillT = 0; document.body.classList.toggle("still", still); }
+    else if (!document.body.classList.contains("still") && !stillT) stillT = setTimeout(() => { stillT = 0; if (isPaused() && !(S.mode === "audio" && S.ps.loading)) document.body.classList.add("still"); }, 700);
     const use = `#i-${p ? "play" : "pause"}`;
     $("#miniPlay use").setAttribute("href", use); $("#pPlay use").setAttribute("href", use); $("#lPlay use").setAttribute("href", use);
     const lab = p ? "تشغيل" : "إيقاف مؤقت";
@@ -714,7 +719,8 @@
 
   // favourites + add to list in the player
   // the heart's sparks: eight small gold dots that fly out once when a song is added
-  (() => { const b = $("#pFav"); if (b && !b.querySelector(".sp8")) b.insertAdjacentHTML("beforeend", `<i class="ring"></i><i class="sp8">${"<i></i>".repeat(8)}</i>`); })();
+  const addSparks = (b) => { if (b && !b.querySelector(".sp8")) b.insertAdjacentHTML("beforeend", `<i class="ring"></i><i class="sp8">${"<i></i>".repeat(8)}</i>`); };
+  addSparks($("#pFav"));
   function syncFav() {
     const b = $("#pFav"); if (!S.cur) return;
     const on = isFav(S.cur.id);
@@ -723,7 +729,7 @@
   $("#pFav").addEventListener("click", () => {
     if (!S.cur) return;
     const on = !isFav(S.cur.id); setFav(S.cur.id, on);
-    const b = $("#pFav"); b.classList.remove("hit", "burst"); void b.offsetWidth; b.classList.add(on ? "burst" : "hit");
+    for (const b of [$("#pFav"), $("#bFav")]) { if (!b) continue; b.classList.remove("hit", "burst"); void b.offsetWidth; b.classList.add(on ? "burst" : "hit"); }
     if (on) buzz();
     refreshHearts();
   });
@@ -755,6 +761,33 @@
     };
   }
   $("#pMore").addEventListener("click", () => { if (S.cur) itemSheet(S.cur.id); });
+  // play the song on the computer from the same second, with the same sound, and turn this screen into its remote
+  const pcIdOf = (it) => it ? (it.pcId || (it.id < 0 ? -it.id : 0)) : 0;
+  function castToPc() {
+    const it = S.cur; if (!it || !has("remote")) return;
+    const pid = pcIdOf(it);
+    if (!pid) { toast("هذي الأغنية على جوالك بس، مو في مكتبة الكمبيوتر"); return; }
+    const at = pos(), v = it.kind === "audio" ? { ...stu.v } : null;
+    if (!isPaused()) toggle();
+    closePlayer();
+    openRemote(true);
+    rmSend("playId", { id: pid, pos: at, fx: v, name: v ? fxName(v) : "" });
+    buzz(); toast("انتقلت للكمبيوتر");
+  }
+  // the button is only the computer's icon; pressed, it opens to say where the song goes, then moves it
+  $("#pCast").addEventListener("click", () => {
+    const b = $("#pCast"); if (b.classList.contains("pop")) return;
+    if (!pcIdOf(S.cur)) { castToPc(); return; }
+    b.classList.add("pop"); buzz();
+    setTimeout(() => { castToPc(); setTimeout(() => b.classList.remove("pop"), 500); }, 650);
+  });
+  function syncCast() {
+    const ok = has("remote") && !N.win && !!pcIdOf(S.cur);
+    $("#pCast").hidden = !ok; const b = $("#bCast"); if (b) b.hidden = !ok;
+    const mini = typeof window.naghamMini === "function";
+    $("#tMini").hidden = !mini; $(".tools").style.setProperty("--tc", mini ? 5 : 4); const m = $("#bMini"); if (m) m.hidden = !mini;
+  }
+  $("#tMini").addEventListener("click", () => { if (typeof window.naghamMini === "function") window.naghamMini(); });
 
   // shuffle + repeat
   function syncShuf() { $("#pShuf").classList.toggle("on", !!D.prefs.shuffle); }
@@ -984,8 +1017,17 @@
   // base: the user's own setting this song's sound started from, so it can be updated, renamed or deleted from here
   let stu = { v: { ...PLAIN }, ab: false, preset: "orig", base: "" };
   const mineP = (id) => D.presets.find((x) => x.id === id);
+  // the lock: one setting that goes with every song until it is undone
+  const curFx = (it) => it && it.kind === "audio" ? (D.prefs.lockFx || D.fx[it.id] || null) : null;
+  function setLock(on) {
+    if (on) D.prefs.lockFx = { ...stu.v, preset: stu.preset, base: stu.base };
+    else { D.prefs.lockFx = null; if (S.cur) applySongFx(S.cur); }
+    saveData(); renderStudio(); updateFxBadge();
+    toast(on ? "ثبّتّ التعديل، بيكمل معك على كل الأغاني" : "فكّيت القفل، وكل أغنية رجعت لتعديلها");
+    buzz();
+  }
   function applySongFx(it) {
-    const v = it.kind === "audio" ? D.fx[it.id] : null;
+    const v = curFx(it);
     stu = { v: { ...PLAIN, ...(v || {}) }, ab: false, preset: v ? (v.preset || "") : "orig", base: v && mineP(v.base || v.preset) ? (v.base || v.preset) : "" };
     pushFx(true);
   }
@@ -1045,8 +1087,8 @@
   }
   function updateFxBadge() {
     if (!S.cur) return;
-    const v = S.cur.kind === "audio" ? D.fx[S.cur.id] : null, n = v && !stu.ab ? fxName(v) : "";
-    const b = $("#fxb"); if (b) { b.hidden = !n; b.textContent = n; }
+    const v = curFx(S.cur), n = v && !stu.ab ? fxName(v) : "", lk = !!D.prefs.lockFx && S.cur.kind === "audio";
+    const b = $("#fxb"); if (b) { b.hidden = !n && !lk; b.innerHTML = (lk ? icon("lock") : "") + esc(n || (lk ? "الأصلي" : "")); b.classList.toggle("lk", lk); }
     $("#miniS").innerHTML = esc(S.cur.artist || "غير معروف") + (n ? ` · <span class="sp">${esc(n)}</span>` : "");
     $("#tStu").classList.toggle("on", !!n);
   }
@@ -1064,6 +1106,9 @@
     $("#sSong").textContent = `${it.title} · ${it.artist || "غير معروف"}`;
     const v = stu.ab ? PLAIN : stu.v;
     $("#sAB").textContent = stu.ab ? "تسمع: الأصلي" : "تسمع: المعدّل"; $("#sAB").classList.toggle("on", stu.ab);
+    const lk = !!D.prefs.lockFx; $("#sLock").classList.toggle("on", lk); $("#sLock").setAttribute("aria-pressed", lk); $("#sLock span").textContent = lk ? "مثبّت" : "ثبّته";
+    $("#sNote").textContent = lk ? "التعديل مثبّت: يكمل معك على كل أغنية تشغّلها لين تفك القفل. اضغط مرتين على أي بار يرجع لوضعه الطبيعي"
+      : "التعديل يتحفظ لكل أغنية لحالها، والقفل يخليه يكمل معك على كل الأغاني. اضغط مرتين على أي بار يرجع لوضعه الطبيعي";
     const all = [...BUILT, ...D.presets.map((p) => ({ ...p, mine: true }))];
     $("#sPresets").innerHTML = all.map((p) => `<button class="pr${p.mine ? " mine" : ""}${stu.preset === p.id ? " on" : ""}" data-p="${p.id}">${p.mine ? "★ " : ""}${esc(p.name)}</button>`).join("")
       + `<button class="pr add" id="sSave">${icon("plus")}احفظ كإعداد</button>`;
@@ -1152,6 +1197,7 @@
   $("#sRows").addEventListener("change", () => { $$("#sPresets button.on").forEach((b) => b.classList.remove("on")); });
   function saveSongFx() {
     if (!S.cur || S.cur.kind !== "audio") return;
+    if (D.prefs.lockFx) { D.prefs.lockFx = { ...stu.v, preset: stu.preset, base: stu.base }; saveData(); return; }
     if (isPlain(stu.v)) delete D.fx[S.cur.id]; else D.fx[S.cur.id] = { ...stu.v, preset: stu.preset, base: stu.base };
     saveData();
   }
@@ -1258,6 +1304,7 @@
   $("#sExport").addEventListener("click", () => {
     if (!S.cur || isPlain(stu.v)) { toast("عدّل شي أول، بعدين صدّر"); return; }
     if (!has("exportFx")) { toast("التصدير يشتغل في نسخة الجوال والكمبيوتر"); return; }
+    if (S.cur && S.cur.id < 0) { toast("نزّلها على جوالك أول، وبعدها تقدر تصدّر نسخة معدّلة", 4500); return; }
     // a copy of a copy: one label for the total, not "(بطيء ٠٫٨٩×) (بطيء ٠٫٨٩×)"
     const st = studioOf(S.cur.title), nm = fxName(stu.v) || "معدّلة";
     let name = nm, base = "";
@@ -1271,6 +1318,7 @@
   });
   $("#tStu").addEventListener("click", () => { if (!S.cur) return; if (S.cur.kind === "video") { toast("الاستوديو للأغاني بس"); return; } renderStudio(); $("#studio").classList.add("on"); });
   $("#sClose").addEventListener("click", () => $("#studio").classList.remove("on"));
+  $("#sLock").addEventListener("click", () => setLock(!D.prefs.lockFx));
 
   // ---------- lyrics ----------
   // each line reads in its own language's direction: Arabic right to left, English left to right
@@ -1488,7 +1536,7 @@
   $("#lPlus").addEventListener("click", () => { D.prefs.lOff = +(D.prefs.lOff + 0.5).toFixed(1); saveData(); toast(`توقيت الكلمات ${D.prefs.lOff > 0 ? "+" : ""}${D.prefs.lOff} ث`, 1500); tickLyrics(true); });
   $("#lFind").addEventListener("click", () => { if (has("lyricsSearch")) findLyrics(); else pasteLyrics(); });
   $("#lSize").addEventListener("click", () => { const z = [24, 28, 34]; D.prefs.lSize = z[(z.indexOf(D.prefs.lSize) + 1) % z.length] || 28; saveData(); document.documentElement.style.setProperty("--lsz", D.prefs.lSize + "px"); tickLyrics(true); });
-  let litI = -1;
+  let litI = -1; const lyWave = { i: -1 };
   function tickLyrics(force) {
     const d = dur(), now = spos(); $("#lpb").style.width = (d ? Math.min(1, now / d) * 100 : 0) + "%";
     if (!LY || !LY.lines) return;
@@ -1501,7 +1549,18 @@
       lyrIdx = i;
       for (let k = 0; k < els.length; k++) { els[k].classList.toggle("on", k === i); els[k].classList.toggle("near", Math.abs(k - i) === 1); }
       const el = els[Math.max(0, i)];
-      if (el) { const box = $("#lbody"); $("#llist").style.transform = `translateY(${-(el.offsetTop - box.clientHeight * 0.32)}px)`; }
+      if (el) {
+        const box = $("#lbody"), y = -(el.offsetTop - box.clientHeight * 0.32), prev = lyWave.i, jump = force || prev < 0 || Math.abs(i - prev) > 2;
+        lyWave.i = i;
+        for (let k = 0; k < els.length; k++) {
+          // the line that starts moves first, the ones under it a moment later, so the words roll up like a wave
+          const d = jump ? 0 : Math.max(0, Math.min(9, k - i + 1)) * 55;
+          const s = els[k].style;
+          s.transitionDelay = `0ms,0ms,${d}ms`;
+          if (jump) { s.transition = "none"; s.setProperty("--ty", y + "px"); void els[k].offsetWidth; s.transition = ""; }
+          else s.setProperty("--ty", y + "px");
+        }
+      }
       for (let k = 0; k < els.length; k++) if (k !== i) els[k].querySelectorAll(".w").forEach((w) => { w.style.setProperty("--p", k < i ? "114%" : "-14%"); w.classList.remove("lit"); });
     }
     const cur = els[i], L = LY.lines[i];
@@ -1718,6 +1777,7 @@
   // ---------- iPhone: your computer downloads ----------
   function renderPcBar() {
     const el = $("#pcBar"); if (!el || !has("pcState")) return;
+    if (N.android) { el.hidden = true; return; }
     const pc = J(N.pcState(), {});
     document.documentElement.classList.toggle("pcon", !!pc.on);
     el.hidden = false;
@@ -1731,6 +1791,14 @@
     else if (e.target.closest("#pcRetry")) { N.pcCheck(); toast("أتأكد من كمبيوترك…"); }
   });
   function pcSheet() {
+    if (!has("scanQR")) {
+      openSheet(`<h2 class="sh">اربط كمبيوترك</h2>
+        <ol class="steps"><li>في الكمبيوتر افتح نَغَم لايت، وروح الإعدادات › ربط الجوال.</li><li>امسح الكود بكاميرا جوالك، واضغط «افتح في نَغَم لايت».</li></ol>
+        <button class="go pr" id="pcPaste">أو الصق رابط الربط</button>
+        <p class="note">لازم تطبيق Tailscale يكون شغال في الجوال والكمبيوتر، وبنفس الحساب.</p>`);
+      $("#pcPaste").onclick = () => Promise.resolve(N.paste()).then((t) => { if (t) { toast("أربط…"); N.pcPair(t); } else toast("ما فيه شي منسوخ"); });
+      return;
+    }
     openSheet(`<h2 class="sh">اربط كمبيوترك</h2>
       <ol class="steps"><li>في الكمبيوتر افتح نَغَم، وروح الإعدادات › ربط الآيفون.</li><li>وجّه الكاميرا على الكود اللي يطلع لك.</li></ol>
       <div class="scan"><video playsinline muted autoplay></video><i></i><span class="ph" id="camMsg">أشغّل الكاميرا…</span></div>
@@ -1747,17 +1815,18 @@
   }
   function onPc(d) {
     if (d.error) toast(d.error, 6000);
-    if (d.paired) { closeSheet(); toast(`انربط ${d.name}. الحين ابحث وحمّل من هنا`, 5000); }
+    if (d.paired) { closeSheet(); toast(N.android ? `انربط ${d.name}. مكتبته تطلع في مكتبتك، وتقدر تتحكم فيه من هنا` : `انربط ${d.name}. الحين ابحث وحمّل من هنا`, 5000); }
     renderPcBar();
     if (S.tab === "set") renderSettings();
   }
 
   // ---------- remote for the computer ----------
-  const RM = { st: null, at: 0, poll: 0, tick: 0, pane: "", busy: 0, volDrag: false };
-  function openRemote() {
+  const RM = { st: null, at: 0, poll: 0, tick: 0, pane: "", busy: 0, volDrag: false, fxDrag: false, fxAt: 0, fxLast: 0, fxT: 0, qsig: "", cast: false };
+  function openRemote(cast) {
     if (!has("remoteState")) return;
-    RM.st = null; RM.pane = "";
-    openSheet(`<div class="rm" id="rmBox"><h3>${icon("pc")}يشتغل على الكمبيوتر</h3><p class="sub" id="rmSub">أتأكد من كمبيوترك…</p><div id="rmBody"><div class="rmwait"></div></div></div>`);
+    RM.st = null; RM.pane = ""; RM.qsig = ""; RM.cast = !!cast;
+    openSheet(`<div class="rm" id="rmBox"><div class="rmhd"><button class="ic pr" data-x aria-label="رجوع">${icon("down")}</button><div class="tx"><b>${icon("pc")}يشتغل على الكمبيوتر</b><span class="sub t" id="rmSub">أتأكد من كمبيوترك…</span></div></div><div id="rmBody"><div class="rmwait"></div></div></div>`);
+    $("#sheet").classList.add("rmfull");
     $("#sheet").onclick = rmClick;
     N.remoteState();
     clearInterval(RM.poll); clearInterval(RM.tick);
@@ -1797,13 +1866,15 @@
       <div class="ct" dir="ltr"><button class="pr" data-r="prev" aria-label="السابق">${icon("prev")}</button><button class="pr" data-r="b10" aria-label="رجّع ١٠ ثواني">${icon("back10")}</button>
         <button class="pp pr" data-r="toggle" id="rmPP" aria-label="تشغيل">${icon("play")}</button><button class="pr" data-r="f10" aria-label="قدّم ١٠ ثواني">${icon("fwd10")}</button><button class="pr" data-r="next" aria-label="التالي">${icon("next")}</button></div>
       <div class="vol" dir="ltr"><span>${icon("music")}</span><input type="range" id="rmVol" min="0" max="100" step="1" aria-label="مستوى الصوت في الكمبيوتر"><span id="rmVolT"></span></div>
-      <div class="acts"><button class="pr" data-r="q">${icon("queue")}الطابور</button><button class="pr" data-r="stu">${icon("studio")}الاستوديو</button>${rmItem(st.id) ? `<button class="pr" data-r="here">${icon("phone")}${DESK ? "كمّلها هنا" : "كمّلها على الجوال"}</button>` : ""}</div>
-      <div id="rmPane"></div>`;
+      <div class="acts"><button class="pr" data-r="q">${icon("queue")}الطابور</button><button class="pr" data-r="stu">${icon("studio")}الاستوديو</button></div>
+      <div id="rmPane"></div>
+      ${rmItem(st.id) ? `<button class="rmhere pr" data-r="here">${icon("phone")}${DESK ? "كمّلها على هذا الجهاز" : "كمّلها على الجوال"}</button>` : ""}`;
     const v = $("#rmVol");
     v.addEventListener("pointerdown", () => { RM.volDrag = true; });
     v.addEventListener("input", () => { rmVolPaint(+v.value); });
     v.addEventListener("change", () => { RM.volDrag = false; RM.st.vol = +v.value / 100; rmSend("vol", { v: +v.value / 100 }); });
     rmUpdate();
+    if (!RM.pane && RM.cast) RM.pane = "stu";
     if (RM.pane) rmPane(RM.pane, true);
   }
   function rmVolPaint(p) { const v = $("#rmVol"); if (!v) return; v.style.setProperty("--v", p + "%"); $("#rmVolT").textContent = AR(Math.round(p)) + "٪"; }
@@ -1813,7 +1884,8 @@
     const fx = $("#rmFx"); if (fx) { fx.hidden = !st.fxName; fx.textContent = st.fxName || ""; }
     const v = $("#rmVol"); if (v && !RM.volDrag) { const p = Math.round((st.vol ?? 1) * 100); v.value = p; rmVolPaint(p); }
     rmTime();
-    if (RM.pane === "q") rmPane("q", true);
+    if (RM.pane === "q") rmQueue();
+    else if (RM.pane === "stu" && !RM.fxDrag && Date.now() - RM.fxAt > 1500) rmStudioSync();
   }
   function rmTime() {
     const st = RM.st; if (!st || !$("#rmFill")) return;
@@ -1827,22 +1899,84 @@
     RM.pane = k;
     $$("#rmBox .acts button").forEach((b) => b.classList.toggle("on", b.dataset.r === k));
     const st = RM.st;
-    if (k === "q") {
-      const q = (st.queue || []).filter((x) => x.i >= st.index);
-      box.innerHTML = q.length ? `<div class="rq">${q.map((x) => `<button class="pr${x.i === st.index ? " cur" : ""}" data-jump="${x.i}"><b class="t" dir="auto">${esc(x.title)}</b><span class="t" dir="auto">${esc(x.artist || "")}</span></button>`).join("")}</div>` : `<p class="rmn">الطابور فاضي.</p>`;
-    } else if (k === "stu") {
-      const all = [...BUILT, ...D.presets];
-      box.innerHTML = `<div class="rp">${all.map((p) => `<button class="pr${st.fxName === p.name || (p.id === "orig" && !st.fxName) ? " on" : ""}" data-pre="${esc(p.id)}">${esc(p.name)}</button>`).join("")}</div><p class="rmn">يتطبق على الأغنية اللي تشتغل في الكمبيوتر.</p>`;
-    }
+    if (k === "q") { RM.qsig = ""; rmQueue(); }
+    else if (k === "stu") rmStudio();
   }
+  // the queue is drawn again only when it really changed, and keeps the place you scrolled to
+  function rmQueue() {
+    const box = $("#rmPane"), st = RM.st; if (!box || !st) return;
+    const q = (st.queue || []).filter((x) => x.i >= st.index);
+    const sig = q.map((x) => x.id).join(",");
+    if (sig === RM.qsig && $(".rq", box)) { $$(".rq [data-jump]", box).forEach((b) => b.classList.toggle("cur", +b.dataset.jump === st.index)); return; }
+    const old = $(".rq", box), top = old ? old.scrollTop : 0, sheetTop = $("#sheet").scrollTop;
+    RM.qsig = sig;
+    box.innerHTML = q.length ? `<div class="rq">${q.map((x) => `<button class="pr${x.i === st.index ? " cur" : ""}" data-jump="${x.i}"><b class="t" dir="auto">${esc(x.title)}</b><span class="t" dir="auto">${esc(x.artist || "")}</span></button>`).join("")}</div>` : `<p class="rmn">الطابور فاضي.</p>`;
+    const nw = $(".rq", box); if (nw && old) nw.scrollTop = top;
+    $("#sheet").scrollTop = sheetTop;
+  }
+  // the studio of the computer: presets, the lock and every bar, each one moves the computer's sound as you drag
+  function rmFxNow() { const f = RM.st && RM.st.fxv; return { ...PLAIN, ...((f && f.v) || {}) }; }
+  function rmStudio() {
+    const box = $("#rmPane"), st = RM.st; if (!box || !st) return;
+    if (!st.fxv) { box.innerHTML = `<p class="rmn">الاستوديو للأغاني بس. شغّل أغنية في الكمبيوتر وتطلع بارات التعديل هنا.</p>`; return; }
+    const v = rmFxNow(), all = [...BUILT, ...D.presets];
+    box.innerHTML = `<div class="rp">${all.map((p) => `<button class="pr" data-pre="${esc(p.id)}">${esc(p.name)}</button>`).join("")}</div>
+      <button class="rlk pr" id="rmLock">${icon("lock")}<span class="tx"><b></b><span></span></span><span class="sw"></span></button>
+      <div class="rsl">${ROWS.map(([k, label, a, b, s]) => `<div class="rs" data-rk="${k}"><span class="l">${label}</span><input type="range" min="${a}" max="${b}" step="${s}" dir="ltr" aria-label="${label}"><span class="v"></span></div>`).join("")}</div>
+      <p class="rmn">يتطبق على الكمبيوتر وأنت تسحب. اضغط مرتين على أي بار يرجع لوضعه الطبيعي.</p>`;
+    rmStudioSync(v);
+  }
+  function rmStudioSync(v0) {
+    const st = RM.st, box = $("#rmPane"); if (!st || !box || !$(".rsl", box)) { if (RM.pane === "stu") rmStudio(); return; }
+    if (!st.fxv) { rmStudio(); return; }
+    const v = v0 || rmFxNow(), lk = !!st.fxv.lock;
+    for (const [k, , a, b, , z, f] of ROWS) {
+      const row = $(`.rs[data-rk="${k}"]`, box); if (!row) continue;
+      const x = k === "pitch" && v.linked ? 12 * Math.log2(v.speed) : +(v[k] ?? z);
+      const inp = $("input", row); inp.value = x; inp.disabled = k === "pitch" && !!v.linked;
+      inp.style.setProperty("--v", ((x - a) / (b - a) * 100) + "%"); inp.style.setProperty("--z", ((z - a) / (b - a) * 100) + "%");
+      $(".v", row).textContent = f(x); row.classList.toggle("on", Math.abs(x - z) > 0.001);
+    }
+    const pre = st.fxv.preset || (isPlain(v) ? "orig" : "");
+    $$("[data-pre]", box).forEach((b) => b.classList.toggle("on", b.dataset.pre === pre));
+    const L = $("#rmLock"); L.classList.toggle("on", lk); $("b", L).textContent = lk ? "التعديل مثبّت على كل الأغاني" : "ثبّت التعديل على كل الأغاني"; $(".tx>span", L).textContent = lk ? "يكمل في الكمبيوتر مع كل أغنية لين تفكه" : "بدل ما كل أغنية ترجع لتعديلها";
+  }
+  // a bar in the remote sends its value about ten times a second while it moves; the computer glides to it
+  function rmFxSend(v, name) {
+    RM.fxAt = Date.now();
+    if (RM.st && RM.st.fxv) RM.st.fxv.v = { ...v };
+    const now = Date.now();
+    clearTimeout(RM.fxT);
+    const go = () => { RM.fxLast = Date.now(); rmSend("fx", { fx: v, name: name || "" }); };
+    if (now - (RM.fxLast || 0) > 100) go(); else RM.fxT = setTimeout(go, 100 - (now - RM.fxLast));
+  }
+  function rmBar(e, final) {
+    const inp = e.target.closest(".rs input"); if (!inp || !RM.st || !RM.st.fxv) return;
+    const k = inp.closest(".rs").dataset.rk, v = rmFxNow();
+    v[k] = +inp.value;
+    if (k === "speed" && v.linked) v.pitch = +(12 * Math.log2(v.speed)).toFixed(2);
+    rmStudioSync(v); rmFxSend(v);
+    if (final) RM.fxDrag = false;
+  }
+  $("#sheet").addEventListener("pointerdown", (e) => { if (e.target.closest(".rs input")) RM.fxDrag = true; });
+  $("#sheet").addEventListener("input", (e) => { if (rmOpen()) rmBar(e); });
+  $("#sheet").addEventListener("change", (e) => { if (rmOpen()) rmBar(e, true); });
+  $("#sheet").addEventListener("pointerup", () => { RM.fxDrag = false; });
+  $("#sheet").addEventListener("dblclick", (e) => {
+    const inp = e.target.closest(".rs input"); if (!inp || !rmOpen() || !RM.st || !RM.st.fxv) return;
+    const k = inp.closest(".rs").dataset.rk, def = ROWS.find((r) => r[0] === k); if (!def) return;
+    inp.value = def[5]; rmBar({ target: inp }, true); buzz();
+  });
   function rmClick(e) {
     const st = RM.st;
+    if (e.target.closest("#rmLock") && st && st.fxv) { st.fxv.lock = !st.fxv.lock; RM.fxAt = Date.now(); rmStudioSync(); rmSend("lock", { on: st.fxv.lock }); buzz(); return; }
     const j = e.target.closest("[data-jump]");
     if (j && st) { rmSend("jump", { i: +j.dataset.jump }); buzz(); return; }
     const pre = e.target.closest("[data-pre]");
     if (pre && st) {
       const p = [...BUILT, ...D.presets].find((x) => x.id === pre.dataset.pre); if (!p) return;
-      rmSend("fx", { fx: { ...PLAIN, ...(p.v || {}) }, name: p.id === "orig" ? "" : p.name });
+      const v = { ...PLAIN, ...(p.v || {}) };
+      if (st.fxv) { st.fxv.preset = p.id; } rmFxSend(v, p.id === "orig" ? "" : p.name); rmStudioSync(v);
       $$("#rmPane [data-pre]").forEach((b) => b.classList.toggle("on", b === pre)); buzz(); return;
     }
     const sk = e.target.closest("#rmSk");
@@ -1874,6 +2008,11 @@
       const id = d.id | 0, it = byId(id); if (!it) return;
       const q = it.kind === "video" ? [id] : S.items.filter((x) => x.kind !== "video").sort((a, b) => b.added - a.added).map((x) => x.id);
       startQueue(q, id, "من الجوال");
+      const at = +d.pos || 0;
+      if (at > 0.5) { N.seek(at); setTimeout(() => { if (S.cur && S.cur.id === id && pos() < at - 1) N.seek(at); }, 400); }
+      if (d.fx && it.kind === "audio") { stu = { v: { ...PLAIN, ...d.fx }, ab: false, preset: "", base: "" }; const p = d.name ? [...BUILT, ...D.presets].find((x) => x.name === d.name) : null; if (p) { stu.preset = p.id; stu.base = mineP(p.id) ? p.id : ""; } saveSongFx(); pushFx(true); }
+    } else if (d.cmd === "lock") {
+      if (!!D.prefs.lockFx !== !!d.on) setLock(!!d.on);
     } else if (d.cmd === "fx" && S.cur && S.cur.kind === "audio" && S.mode === "audio") {
       const v = { ...PLAIN, ...(d.fx || {}) };
       const p = d.name ? [...BUILT, ...D.presets].find((x) => x.name === d.name) : null;
@@ -1908,8 +2047,8 @@
     if (has("pcState")) {
       const pc = J(N.pcState(), {});
       h += `<div class="grp"><h3>كمبيوترك</h3><div class="card">` + (pc.on
-        ? `<div class="it"><span class="fi">${icon("pc")}</span><span class="tx"><b>${esc(pc.name)}</b><span class="pcst${pc.online === false ? " off" : ""}">${pc.online === false ? "مو متصل الحين" : pc.online ? "متصل، والتحميل يصير عن طريقه" : "أتأكد من الاتصال…"}</span></span><button class="pill pr" id="pcOff">افصل</button></div>${has("remoteState") ? `<button class="it" id="rmOpen2"><span class="fi">${icon("play")}</span><span class="tx"><b>تحكم باللي يشتغل على الكمبيوتر</b><span>شغّل ووقّف، قدّم، غيّر الصوت والتعديل من جوالك</span></span></button>` : ""}`
-        : `<button class="it" id="pcLink"><span class="fi">${icon("pc")}</span><span class="tx"><b>اربط كمبيوترك</b><span>تبحث وتحمّل من داخل نَغَم، وكمبيوترك يسوي التحميل</span></span></button>`)
+        ? `<div class="it"><span class="fi">${icon("pc")}</span><span class="tx"><b>${esc(pc.name)}</b><span class="pcst${pc.online === false ? " off" : ""}">${pc.online === false ? "مو متصل الحين" : pc.online ? (N.android ? "متصل، ومكتبته في مكتبتك" : "متصل، والتحميل يصير عن طريقه") : "أتأكد من الاتصال…"}</span></span><button class="pill pr" id="pcOff">افصل</button></div>${has("remoteState") ? `<button class="it" id="rmOpen2"><span class="fi">${icon("play")}</span><span class="tx"><b>تحكم باللي يشتغل على الكمبيوتر</b><span>شغّل ووقّف، قدّم، غيّر الصوت والتعديل من جوالك</span></span></button>` : ""}`
+        : `<button class="it" id="pcLink"><span class="fi">${icon("pc")}</span><span class="tx"><b>اربط كمبيوترك</b><span>${N.android ? "تشوف مكتبة الكمبيوتر، تنزل منها لجوالك، وتتحكم باللي يشتغل عليه" : "تبحث وتحمّل من داخل نَغَم، وكمبيوترك يسوي التحميل"}</span></span></button>`)
         + `</div></div>`;
     }
     h += `<div class="grp"><h3>الشكل</h3><div class="card">
@@ -1969,7 +2108,9 @@
   let importing = false;
   window.nagham = {
     // what the computer tells the phone's remote about the song's sound, like "بطيء ٠٫٨٩×"
-    fxLabel() { return S.cur && S.cur.kind === "audio" && S.mode === "audio" && D.fx[S.cur.id] ? fxName({ ...PLAIN, ...D.fx[S.cur.id] }) : ""; },
+    fxLabel() { const v = S.cur && S.mode === "audio" ? curFx(S.cur) : null; return v ? fxName({ ...PLAIN, ...v }) : ""; },
+    // the sound settings in full, so the phone's remote can show and move every bar
+    fxState() { return S.cur && S.cur.kind === "audio" && S.mode === "audio" ? { v: { ...stu.v }, lock: !!D.prefs.lockFx, preset: stu.preset } : null; },
     back() {
       if (sheetOn) { closeSheet(); return true; }
       if ($("#studio").classList.contains("on")) { $("#studio").classList.remove("on"); return true; }
@@ -2063,14 +2204,15 @@
           <button class="pp pr" id="bPlay" aria-label="تشغيل">${icon("play")}</button><button class="md pr" id="bNext" aria-label="التالي">${icon("next")}</button><button class="sm pr" id="bRep" aria-label="تكرار">${icon("repeat")}</button></div>
         <div class="b-seek" dir="ltr"><span id="bCur">0:00</span><div class="b-trk" id="bTrk"><i id="bFill"></i></div><span id="bLeft">0:00</span></div>
       </div>
-      <div class="b-side"><button class="ib pr" id="bLyr" aria-label="الكلمات">${icon("lyrics")}</button><button class="ib pr" id="bQue" aria-label="الطابور">${icon("queue")}</button>
+      <div class="b-side"><button class="ib pr" id="bCast" aria-label="شغّلها على الكمبيوتر" hidden>${icon("pc")}</button><button class="ib pr" id="bStu" aria-label="الاستوديو">${icon("studio")}</button><button class="ib pr" id="bLyr" aria-label="الكلمات">${icon("lyrics")}</button><button class="ib pr" id="bQue" aria-label="الطابور">${icon("queue")}</button><button class="ib pr" id="bMini" aria-label="المشغل الصغير" hidden>${icon("mini")}</button>
         <button class="ib pr" id="bMute" aria-label="الصوت"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path id="bVolW" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg></button>
         <input type="range" id="bVol" min="0" max="100" value="${D.prefs.vol ?? 100}" aria-label="مستوى الصوت" dir="ltr"></div>`;
     document.body.appendChild(b);
     $("#bPlay").onclick = toggle; $("#bPrev").onclick = () => step(-1); $("#bNext").onclick = () => step(1);
     $("#bShuf").onclick = () => $("#pShuf").click(); $("#bRep").onclick = () => $("#pRep").click();
     $("#bArt").onclick = openPlayer; b.querySelector(".b-now .tx").onclick = openPlayer;
-    $("#bFav").onclick = () => $("#pFav").click();
+    $("#bFav").onclick = () => $("#pFav").click(); addSparks($("#bFav"));
+    $("#bStu").onclick = () => $("#tStu").click(); $("#bCast").onclick = castToPc; $("#bMini").onclick = () => $("#tMini").click();
     $("#bLyr").onclick = () => $("#tLyr").click(); $("#bQue").onclick = () => $("#tQue").click();
     $("#bTrk").onclick = (e) => { const r = $("#bTrk").getBoundingClientRect(); if (dur()) seekTo(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * dur()); };
     const vol = (v) => { D.prefs.vol = v; saveData(); if (has("setVolume")) N.setVolume(v / 100); video.volume = v / 100; $("#bVol").style.setProperty("--v", v + "%"); $("#bVolW").style.opacity = v ? 1 : 0.15; };
@@ -2085,6 +2227,7 @@
       $("#bArt").setAttribute("style", artStyle(it)); $("#bArt").innerHTML = artInner(it);
       $("#bT").textContent = it.title; $("#bA").textContent = it.artist || "غير معروف";
       $("#bFav").classList.toggle("on", isFav(it.id));
+      $("#bStu").classList.toggle("on", !!curFx(it) && !isPlain(curFx(it)));
     }
     $("#dbar").classList.toggle("idle", !it);
     $("#bPlay use").setAttribute("href", `#i-${isPaused() ? "play" : "pause"}`);
